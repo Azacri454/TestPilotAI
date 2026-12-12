@@ -11,7 +11,7 @@ Each candidate gets four component scores between 0 and 100.
 
 `priority = 0.4 × risk + 0.3 × history + 0.2 × coverage + 0.1 × efficiency`
 
-Settings accept nonnegative weights that sum to one. The engine updates components after each observation and records the selected scenario, weighted score and component values. The first step discovers the entry page. Subsequent candidate sets change as the graph grows. A scenario key leaves the queue after one selection. Independent replay is separately budgeted by the verifier. The delta-debugging pass tries at most five reduced sequences on a reset fixture.
+Settings accept nonnegative weights that sum to one. The engine updates components after each observation and records the selected scenario, weighted score and component values. The first step discovers the entry page. Subsequent candidate sets change as the graph grows. A scenario key leaves the queue after one selection. Independent replay is separately budgeted by the verifier. The delta-debugging pass tries at most five reduced sequences on a reset fixture. A reduction must match both the failed rule and its observed value, so a missing precondition cannot be substituted for the original failure.
 
 Random selection uses a seeded generator over available cases. The static baseline uses intrinsic business risk without mission or observation updates. Adaptive planning uses the weighted recomputation. Discovery still generates candidates for all strategies, so the experiment compares ordering policies under common instrumentation. The weights are experimental. The demo does not estimate generalization to unfamiliar websites or distinguish the contribution of each individual weight.
 

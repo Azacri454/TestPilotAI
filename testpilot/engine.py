@@ -136,7 +136,8 @@ class Engine:
         reduced, attempts, successes = steps, 0, 0
         if confirmed and steps and self.fixture and not self.benchmark:
             async def reproduces(candidate):
-                return matches(await self.executor.run(case, capture=False, steps=candidate))
+                outcome = await self.executor.run(case, capture=False, steps=candidate)
+                return matches(outcome) and outcome.get("actual") == result.get("actual")
             reduced, attempts, successes = await minimize(steps, reproduces)
         hint, fix = GUIDANCE.get(case.key, ("Inspect the server response and the captured browser behavior.",
                                           "Compare the observed result with the documented behavior."))

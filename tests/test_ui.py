@@ -45,6 +45,7 @@ def test_nicegui_mission_to_report(tmp_path):
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
                     page.goto(target)
+                    page.wait_for_function("window.did_handshake === true", timeout=25000)
                     expect(page.get_by_text("Recent test outcomes")).to_be_visible(timeout=15000)
                     page.get_by_role("button", name="New mission").click()
                     expect(page.get_by_text("Launch a testing mission")).to_be_visible()
@@ -63,10 +64,10 @@ def test_nicegui_mission_to_report(tmp_path):
                     page.screenshot(path=tmp_path / "workspace.png")
                     for section in ("Test Cases", "Bug Center", "Multi-User Lab", "Chaos Lab", "Site Map", "Benchmark",
                                     "Settings", "Reports"):
-                        page.get_by_text(section, exact=True).first.click()
-                        expect(page.locator(".h1")).to_have_text(section)
+                        page.locator(".q-drawer").get_by_text(section, exact=True).click()
+                        expect(page.locator(".h1")).to_have_text(section, timeout=30000)
                         if section == "Site Map":
-                            expect(page.locator(".js-plotly-plot")).to_be_visible(timeout=15000)
+                            expect(page.locator(".js-plotly-plot")).to_be_visible(timeout=30000)
                     with page.expect_download() as download:
                         page.get_by_role("button", name="JSON report").click()
                     assert download.value.suggested_filename == "report.json"

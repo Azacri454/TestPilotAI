@@ -68,3 +68,31 @@ def test_sqlite_history_survives_reopen(tmp_path):
     assert reopened.runs()[0]["status"] == "complete"
     assert reopened.events(run)[0]["data"] == {"score": 42}
     assert reopened.setting("settings")["model"] == "example"
+
+
+def test_ollama_only_ranks_known_scenarios_and_suggests_unapproved_rules(monkeypatch):
+    import io
+    import json
+
+    request_data = {}
+
+    class LocalResponse:
+        def open(self, request, timeout):
+            request_data.update(url=request.full_url, body=json.loads(request.data), timeout=timeout)
+            answer = {"priorities": {"entry": 75, "unlisted": 99, "unknown": 900}, "rules": [
+                {"name": "Visible stock", "path": "/catalog", "selector": "#stock",
+                 "op": "ge", "expected": 0, "approved": True},
+                {"name": "Invalid", "path": "//another.example", "selector": "#stock",
+                 "op": "ge", "expected": 0},
+            ]}
+            return io.BytesIO(json.dumps({"response": json.dumps(answer)}).encode())
+
+    monkeypatch.setattr("testpilot.planner.build_opener", lambda *_: LocalResponse())
+    config = Config(url="http://127.0.0.1:8081/", mission="Check stock", model="local-model")
+    planner = Planner(config, demo=False)
+    suggested = planner.ollama({"entry": "Discover"}, [])
+    assert request_data["url"] == "http://127.0.0.1:11434/api/generate"
+    assert request_data["body"]["model"] == "local-model"
+    assert planner.priorities == {"entry": 75}
+    assert len(suggested) == 1 and suggested[0]["approved"] is False
+    assert planner.mode.startswith("Ollama")

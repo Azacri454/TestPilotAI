@@ -35,6 +35,11 @@ def test_seeded_and_reference_browser_workflows(tmp_path):
                         assert summary["coverage"] == 100
                         assert any(event["kind"] == "participant" for event in events)
                         assert len(list(directory.glob("*.png"))) >= summary["tests"]
+                        if bugs:
+                            discount = next(event["data"] for event in events if event["kind"] == "bug"
+                                            and event["data"]["key"] == "discount")
+                            assert discount["actual"] == 40
+                            assert discount["reduced"] == ["catalog", "add", "discount"]
             finally:
                 await chromium.close()
     asyncio.run(test())
