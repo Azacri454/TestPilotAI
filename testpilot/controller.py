@@ -54,9 +54,14 @@ class Controller:
                 self.store.add(run, "message", role="Worker", text=f"Worker exited with code {process.returncode}.")
 
     def control(self, run, action):
-        if run not in self.processes or self.processes[run].poll() is not None:
+        process = self.processes.get(run)
+        if process is not None and process.poll() is not None:
+            return False
+        if not any(row["id"] == run and row["status"] in {"queued", "running"} for row in self.store.runs()):
             return False
         directory = self.paths(run)
+        if not directory.is_dir():
+            return False
         if action == "resume":
             (directory / "pause").unlink(missing_ok=True)
         elif action in {"pause", "stop"}:

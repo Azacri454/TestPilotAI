@@ -1,24 +1,27 @@
 """LangGraph coordinates one bounded QA run and persists decisions as they happen."""
 
 import asyncio
+from contextlib import suppress
 from dataclasses import asdict
 from time import monotonic
 from typing import TypedDict
 from urllib.parse import urlsplit
 
+import httpx
 import networkx as nx
 from langgraph.graph import END, START, StateGraph
 
 from .browser import Browser
 from .execution import Executor, minimize
-from .model import Scenario
+from .interactions import StateCoverage
+from .model import SCAN_MODES, Scenario
+from .navigation import page_url
 from .planner import Planner
 
 
 class State(TypedDict, total=False):
     count: int
-    selected: Scenario | None
-    observation: dict
+    selected: list[Scenario]
 
 
 GUIDANCE = {
@@ -32,9 +35,18 @@ GUIDANCE = {
 }
 
 
+async def watch_mission(directory, deadline):
+    while not (directory / "stop").exists():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return "mission_timeout"
+        await asyncio.sleep(min(0.1, remaining))
+    return "stopped"
+
+
 class Engine:
     def __init__(self, chromium, config, store, run, directory, fixture_state=None,
-                 strategy="adaptive", seed=1, benchmark=False):
+                 strategy="adaptive", seed=1, benchmark=False, deadline=None):
         self.store = store
         self.run = run
         self.config = config
@@ -48,12 +60,18 @@ class Engine:
         self.browser = Browser(chromium, config, directory, self.emit, fixture=self.fixture)
         self.executor = Executor(self.browser, fixture_state)
         self.graph = nx.DiGraph()
-        self.graph.add_node(config.url, visited=False)
+        self.graph.add_node(page_url(config.url), visited=False)
         self.results = []
+        self.surfaces = StateCoverage("passive" if self.fixture else config.testing_mode)
+        self.approved_checks = {case.key: {"name": case.title, "status": "untested"}
+                                for case in self.planner.pending.values() if case.kind in {"rule", "workflow"}}
         self.bugs = {}
         self.verification = []
         self.last_model_count = -100
         self.started = 0.0
+        self.deadline = deadline
+        self.finish_reason = ""
+        self.parallel = 1 if benchmark or self.fixture or config.functional or config.testing_mode != "passive" else SCAN_MODES[config.scan_mode]["parallel"]
 
     def emit(self, kind, **data):
         self.store.add(self.run, kind, **data)
@@ -62,65 +80,132 @@ class Engine:
         count = state["count"]
         while (self.directory / "pause").exists() and not (self.directory / "stop").exists():
             await asyncio.sleep(0.2)
-        if ((self.directory / "stop").exists() or count >= self.config.max_tests
-                or not self.planner.pending or self.browser.requests >= self.config.max_requests):
-            return {"selected": None}
-        if self.config.model and (count == 1 or count - self.last_model_count >= 4 and count > 1):
+        if (self.directory / "stop").exists():
+            self.finish_reason = "stopped"
+        elif self.browser.requests >= self.config.max_requests:
+            self.finish_reason = "request_budget"
+        elif not self.planner.pending:
+            self.finish_reason = "exploration_exhausted"
+        elif count >= self.config.max_tests:
+            self.finish_reason = "scenario_budget"
+        if self.finish_reason:
+            return {"selected": []}
+        observed_issue = bool(self.results and self.results[-1]["findings"])
+        since_model = count - self.last_model_count
+        if self.config.model and (count == 1 or count > 1 and (since_model >= 4 or observed_issue and since_model >= 2)):
             self.last_model_count = count
             try:
-                options = {key: case.title for key, case in self.planner.pending.items()}
-                suggestions = await asyncio.to_thread(self.planner.ollama, options, self.results[-3:])
-                self.emit("message", role="Planner", text="Ollama ranked available scenarios.", mode=self.planner.mode)
+                candidates = sorted(self.planner.pending.values(), key=lambda case: self.planner.scores(case)[0], reverse=True)
+                options = {case.key: {"title": case.title[:70], "kind": case.kind,
+                                      "signals": self.planner.signals.get(case.key, 0),
+                                      "state": case.data.get("state"),
+                                      "control": case.data.get("action", {}).get("role")}
+                           for case in candidates[:14]}
+                self.emit("message", role="Planner", text="Local Ollama is evaluating the observed evidence.")
+                suggestions = await self.planner.ollama_async(options, self.results[-3:])
+                recommendation = self.planner.recommendation
+                text = ("Ollama proposed " + recommendation["scenario"] + ". " + recommendation["reason"]
+                        if recommendation else "Ollama ranked available scenarios using current observations.")
+                self.emit("message", role="Planner", text=text, mode=self.planner.mode)
                 for rule in suggestions:
                     self.emit("suggestion", **rule)
-            except (OSError, KeyError, TypeError, ValueError) as error:
+            except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError) as error:
                 self.planner.mode = "Deterministic"
+                self.planner.priorities.clear()
+                self.planner.recommendation = {}
                 self.emit("message", role="Planner", text=f"Ollama unavailable ({type(error).__name__}). Using deterministic planning.",
                           mode=self.planner.mode)
         choices = [{"key": case.key, "title": case.title, "score": self.planner.scores(case)[0]}
                    for case in self.planner.pending.values()]
         self.emit("plan", scenarios=sorted(choices, key=lambda case: case["score"], reverse=True))
-        scenario = self.planner.choose()
+        capacity = 1 if count == 0 else self.parallel
+        batch = [self.planner.choose() for _ in range(min(capacity, len(self.planner.pending),
+                                                         self.config.max_tests - count))]
+        for scenario in batch:
+            self.record_decision(scenario)
+        return {"selected": batch}
+
+    def record_decision(self, scenario):
         score, components = self.planner.scores(scenario)
         self.emit("decision", key=scenario.key, scenario=scenario.title, agent={"visit": "Explorer",
                   "multi": "Multi-User", "chaos": "Chaos", "rule": "Invariant",
-                  "fixture_rule": "Execution"}[scenario.kind], score=score,
+                  "fixture_rule": "Execution", "workflow": "Functional testing",
+                  "interaction": "State Explorer", "form_check": "Form testing",
+                  "layout_check": "Responsive check"}[scenario.kind], score=score,
+                  observation_signal=self.planner.signals.get(scenario.key, 0),
                   components=dict(zip(("business risk", "bug history", "coverage", "efficiency"), components)),
-                  strategy=self.planner.strategy)
-        return {"selected": scenario}
+                  strategy=self.planner.strategy, mode=self.planner.mode,
+                  model_rationale=self.planner.recommendation.get("reason", "")
+                  if self.planner.recommendation.get("scenario") == scenario.key else "")
 
     async def act(self, state):
-        case = state["selected"]
-        result = await self.executor.run(case, f"case-{state['count'] + 1}", capture=not self.benchmark)
-        return {"observation": result}
+        async def run(index, case):
+            result = await self.executor.run(case, f"case-{index + 1}", capture=not self.benchmark)
+            return index, case, result
 
-    async def observe(self, state):
-        case, result = state["selected"], state["observation"]
+        finished = []
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(index, case)) for index, case in enumerate(state["selected"], state["count"])]
+            for task in asyncio.as_completed(tasks):
+                index, case, result = await task
+                self.observe(case, result)
+                finished.append((index, case, result))
+        for index, case, result in finished:
+            await self.verify(case, result, index)
+        return {"count": state["count"] + len(finished)}
+
+    def observe(self, case, result):
         if case.kind == "visit" and result.get("status_code"):
-            self.graph.add_node(case.url, visited=True, status=result.get("status_code"),
+            source = page_url(case.url)
+            self.graph.add_node(source, visited=True, status=result.get("status_code"),
                                 controls=result.get("controls", []))
-            links = result.get("links", [])
+        surface = result.get("state")
+        links = result.get("links", [])
+        if links:
+            source = surface["url"] if surface else page_url(case.url)
             for link in links:
                 url = link["url"]
                 if url not in self.graph:
                     self.graph.add_node(url, visited=False)
-                self.graph.add_edge(case.url, url, label=link["label"])
-            self.planner.discover(links)
+                self.graph.add_edge(source, url, label=link["label"])
+            self.planner.discover(links, result.get("findings", ()), source=source)
+        if case.key in self.approved_checks:
+            self.approved_checks[case.key]["status"] = "inaccessible" if result.get("passed") is None else "tested"
+        if surface or case.kind in {"interaction", "form_check", "layout_check", "rule", "workflow"}:
+            self.surfaces.observe(case, result, self.planner)
+            self.emit("state_progress", navigation=self.navigation_coverage(),
+                      approved_checks=list(self.approved_checks.values()), **self.surfaces.summary())
         for url, status in self.browser.visits.items():
             self.graph.add_node(url, visited=True, status=status)
         self.graph.add_edges_from(sorted(self.browser.transitions))
         self.emit("graph", nodes=self.graph_as_rows(), edges=list(self.graph.edges))
         self.planner.observe(case, result)
         self.results.append({"key": case.key, "kind": case.kind, "passed": result.get("passed"),
-                             "actual": result.get("actual"), "duration": result["duration"]})
-        self.emit("result", scenario=asdict(case), **result)
-        return {}
+                             "actual": result.get("actual"), "duration": result["duration"],
+                             "findings": [item["category"] for item in result.get("findings", [])]})
+        self.emit("result", scenario=asdict(case), requests=self.browser.requests, **result)
 
-    async def verify(self, state):
-        case, result = state["selected"], state["observation"]
-        if result.get("passed") is False and result.get("signature") and result["signature"] not in self.bugs:
-            await self.analyze(case, result, state["count"])
-        return {"count": state["count"] + 1}
+    async def verify(self, case, result, index):
+        findings = [item for item in result.get("findings", []) if item["signature"] not in self.bugs]
+        if findings:
+            self.emit("message", role="Bug Analyzer", text=f"Checking {len(findings)} new observations in a fresh browser.")
+            replay = await self.executor.run(case, f"replay-{index + 1}", capture=not self.benchmark)
+            replayed = {item["signature"] for item in replay.get("findings", [])}
+            for item in findings:
+                confirmed = item["signature"] in replayed
+                self.verification.append(confirmed)
+                bug = {
+                    **item, "key": item["signature"], "url": case.url, "confirmed": confirmed,
+                    "severity": "Medium", "screenshot": result.get("screenshot"),
+                    "replay_screenshot": replay.get("screenshot"),
+                    "possible_cause": "Inspect the browser evidence for the affected document or resource.",
+                    "suggested_fix": item["expected"], "steps": self.reproduction(case),
+                    "reduced": [], "removed": 0, "replay_success_rate": float(confirmed),
+                }
+                self.bugs[item["signature"]] = bug
+                self.emit("bug", **bug)
+        elif result.get("passed") is False and result.get("signature") and result["signature"] not in self.bugs:
+            await self.analyze(case, result, index)
 
     async def analyze(self, case, result, index):
         self.emit("message", role="Bug Analyzer", text=f"Replaying {case.title} in a fresh browser context.")
@@ -154,6 +239,9 @@ class Engine:
         self.emit("bug", **bug)
 
     def reproduction(self, case):
+        if case.kind in {"interaction", "form_check", "layout_check"}:
+            trail = [f"Activate {entry['action']['name']}." for entry in case.data["trail"]]
+            return [f"Open {case.url}.", *trail, f"Execute {case.title} and compare the observed result."]
         if case.kind == "multi":
             return [f"Open {case.url} in {self.config.users} independent browser contexts.",
                     "Submit Reserve demo room simultaneously.", "Reload and read confirmed reservations."]
@@ -164,6 +252,12 @@ class Engine:
     def graph_as_rows(self):
         return [{"url": url, **data} for url, data in self.graph.nodes(data=True)]
 
+    def navigation_coverage(self):
+        targets = {target for _, target in self.graph.edges}
+        return {"links": self.graph.number_of_edges(),
+                "targets_checked": sum(self.graph.nodes[node]["visited"] for node in targets),
+                "targets": len(targets)}
+
     def summary(self):
         recovered = [case["passed"] for case in self.results if case["kind"] == "chaos" and case["passed"] is not None]
         visited = sum(data["visited"] for _, data in self.graph.nodes(data=True))
@@ -172,27 +266,58 @@ class Engine:
                 "inconclusive": sum(case["passed"] is None for case in self.results),
                 "confirmed": [bug["key"] for bug in self.bugs.values() if bug["confirmed"]],
                 "coverage": round(100 * visited / max(1, len(self.graph)), 1),
-                "visited": visited, "discovered": len(self.graph), "actions": self.browser.actions,
+                "visited": visited, "discovered": len(self.graph), "actions": self.browser.actions, "requests": self.browser.requests,
                 "seconds": round(monotonic() - self.started, 3),
                 "reproduction_rate": sum(self.verification) / len(self.verification) if self.verification else None,
                 "resilience": round(100 * sum(recovered) / len(recovered), 1) if recovered else None,
                 "chaos_samples": len(recovered), "mode": self.planner.mode,
-                "sequence": [result["key"] for result in self.results]}
+                "sequence": [result["key"] for result in self.results],
+                "finish_reason": self.finish_reason, "scan_mode": self.config.scan_mode,
+                "testing_mode": self.config.testing_mode, "state_coverage": self.surfaces.summary(),
+                "approved_checks": list(self.approved_checks.values()),
+                "navigation": self.navigation_coverage()}
 
     async def execute(self):
         self.started = monotonic()
-        self.emit("message", role="User", text=self.config.mission, mode=self.planner.mode)
+        if self.deadline is None:
+            self.deadline = self.started + self.config.max_duration_s
+        if self.config.mission:
+            self.emit("message", role="User", text=self.config.mission, mode=self.planner.mode)
+        else:
+            self.emit("mission_plan", objectives=self.planner.objectives())
+            self.emit("message", role="Planner", text="Building an automatic plan as the browser discovers the site.",
+                      mode=self.planner.mode)
         graph = StateGraph(State)
-        for name in ("plan", "act", "observe", "verify"):
+        for name in ("plan", "act"):
             graph.add_node(name, getattr(self, name))
         graph.add_edge(START, "plan")
         graph.add_conditional_edges("plan", lambda state: "act" if state["selected"] else END, ["act", END])
-        graph.add_edge("act", "observe")
-        graph.add_edge("observe", "verify")
-        graph.add_edge("verify", "plan")
-        await graph.compile().ainvoke({"count": 0}, {"recursion_limit": self.config.max_tests * 4 + 6})
+        graph.add_edge("act", "plan")
+        scan = asyncio.create_task(graph.compile().ainvoke(
+            {"count": 0}, {"recursion_limit": self.config.max_tests * 2 + 6}))
+        monitor = asyncio.create_task(watch_mission(self.directory, self.deadline))
+        try:
+            done, _ = await asyncio.wait({scan, monitor}, return_when=asyncio.FIRST_COMPLETED)
+            if scan in done:
+                await scan
+            else:
+                self.finish_reason = monitor.result()
+        finally:
+            monitor.cancel()
+            scan.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
+            with suppress(asyncio.CancelledError):
+                await scan
+        if self.finish_reason == "exploration_exhausted":
+            ending = ("All discovered in-scope routes were checked. Controls without declared routes were inventoried."
+                      if self.config.testing_mode == "passive" else
+                      "The authorized route and state exploration queue is empty. Coverage records remaining controls.")
+            self.emit("message", role="Explorer", text=ending)
         if not self.benchmark:
             self.store.save(self.memory_key, self.planner.history)
+        if self.surfaces.states:
+            self.emit("state_graph", **self.surfaces.graph())
         summary = self.summary()
         self.emit("summary", **summary)
         return summary

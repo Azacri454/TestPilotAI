@@ -2,17 +2,32 @@
 
 import asyncio
 import math
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 from playwright.async_api import Error as BrowserError
 
-from .model import OPERATORS, origin
+from .model import OPERATORS, SCAN_MODES, origin
+from .navigation import INVENTORY, ROUTED_CONTROLS, WAIT_FOR_RENDER, page_url, route_fragment, route_key
 
 POSTS = frozenset({"/add", "/discount", "/order", "/reserve", "/login"})
 NAVIGATION_LIMIT = 45
+WRITE_ACTIONS = frozenset({
+    "delete", "remove", "reset", "logout", "signout", "checkout", "unsubscribe",
+    "purchase", "place-order", "cancel-order", "add-to-cart", "update", "save", "expire", "recover",
+})
+
+
+def read_only_url(url):
+    parts = urlsplit(url)
+    client_path, _, client_query = route_fragment(parts.fragment).partition("?")
+    segments = unquote(parts.path + "/" + client_path.lstrip("!")).casefold().split("/")
+    if any(segment.partition(";")[0] in WRITE_ACTIONS for segment in segments):
+        return False
+    return not any(key.casefold() in {"action", "_method", "method"} and value.casefold() in WRITE_ACTIONS
+                   for key, value in parse_qsl(parts.query) + parse_qsl(client_query))
 
 STEPS = {
     "catalog": ("navigate", "/catalog"),
@@ -42,6 +57,14 @@ class Browser:
         self.visits = {}
         self.transitions = set()
 
+    @property
+    def render_ms(self):
+        return min(self.config.timeout_ms, SCAN_MODES[self.config.scan_mode]["render_ms"])
+
+    async def bound(self, operation, seconds=None):
+        async with asyncio.timeout(seconds if seconds is not None else self.config.timeout_ms / 1000):
+            return await operation
+
     def accepts(self, url):
         try:
             return origin(url) == self.site
@@ -54,37 +77,37 @@ class Browser:
         method = request.method
         if not self.accepts(request.url) or (method not in {"GET", "HEAD"} and
                                              not (self.fixture and method == "POST" and path in POSTS)):
-            await route.abort("blockedbyclient")
+            await self.bound(route.abort("blockedbyclient"))
             return
-        if not self.fixture and path.casefold().rstrip("/").endswith((
-            "/logout", "/signout", "/delete", "/remove", "/reset", "/checkout", "/unsubscribe",
-        )):
-            await route.abort("blockedbyclient")
+        if not self.fixture and not read_only_url(request.url):
+            await self.bound(route.abort("blockedbyclient"))
             return
         async with self.rate_lock:
             if self.requests >= self.config.max_requests:
-                await route.abort("blockedbyclient")
+                await self.bound(route.abort("blockedbyclient"))
                 return
-            self.requests += 1
             delay = self.next_request - monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
             self.next_request = monotonic() + 1 / self.config.requests_per_second
+            self.requests += 1
         if self.fixture:
-            await route.continue_()
+            await self.bound(route.continue_())
             return
         response = None
         try:
-            response = await route.fetch(max_redirects=0, timeout=self.config.timeout_ms)
+            response = await self.bound(route.fetch(max_redirects=0, timeout=self.config.timeout_ms))
             if 300 <= response.status < 400:
-                await route.fulfill(status=response.status, content_type="text/html", body="<h1>Redirect skipped</h1>")
+                await self.bound(route.fulfill(status=response.status, content_type="text/html", body="<h1>Redirect skipped</h1>"))
                 return
-            await route.fulfill(response=response)
-        except BrowserError:
-            await route.abort("failed")
+            await self.bound(route.fulfill(response=response))
+        except (BrowserError, TimeoutError):
+            with suppress(BrowserError, TimeoutError):
+                await self.bound(route.abort("failed"))
         finally:
             if response:
-                await response.dispose()
+                with suppress(BrowserError, TimeoutError):
+                    await self.bound(response.dispose())
 
     @asynccontextmanager
     async def session(self, label, capture=True):
@@ -94,13 +117,14 @@ class Browser:
         if recording:
             options["record_video_dir"] = str(self.evidence)
             options["record_video_size"] = {"width": 800, "height": 528}
-        context = await self.chromium.new_context(**options)
+        context = await self.bound(self.chromium.new_context(**options))
         page = None
         try:
-            await context.route("**/*", self.guard)
-            await context.route_web_socket("**/*", lambda ws: ws.close(code=1008, reason="Scope policy"))
-            page = await context.new_page()
+            await self.bound(context.route("**/*", self.guard))
+            await self.bound(context.route_web_socket("**/*", lambda ws: ws.close(code=1008, reason="Scope policy")))
+            page = await self.bound(context.new_page())
             page.set_default_timeout(self.config.timeout_ms)
+            page.set_default_navigation_timeout(self.config.timeout_ms)
             current = None
 
             def record_navigation(response):
@@ -108,7 +132,7 @@ class Browser:
                 request = response.request
                 if (request.is_navigation_request() and request.frame == page.main_frame
                         and 200 <= response.status < 300 and self.accepts(response.url)):
-                    url = urldefrag(response.url).url
+                    url = page_url(request.url)
                     self.visits[url] = response.status
                     if current and current != url:
                         self.transitions.add((current, url))
@@ -117,64 +141,72 @@ class Browser:
             page.on("response", record_navigation)
             yield page
         finally:
-            await context.close()
+            with suppress(TimeoutError, BrowserError):
+                await self.bound(context.close(), seconds=2)
             if page is not None and page.video is not None:
-                video = await page.video.path()
-                self.emit("evidence", scenario=label, file=Path(video).name, type="video")
+                with suppress(TimeoutError, BrowserError):
+                    video = Path(await self.bound(page.video.path(), seconds=2))
+                    if video.is_file():
+                        self.emit("evidence", scenario=label, file=video.name, type="video")
 
     async def action(self, page, name, operation):
         self.actions += 1
         self.emit("action", name=name)
-        return await operation()
+        return await self.bound(operation())
 
     async def goto(self, page, url):
         destination = urljoin(self.config.url, url)
         if not self.accepts(destination):
             raise ValueError("Navigation outside the approved origin.")
-        return await self.action(page, "Open " + urlsplit(destination).path,
-                                 lambda: page.goto(destination, wait_until="domcontentloaded"))
+        if not self.fixture and not read_only_url(destination):
+            raise ValueError("This route is excluded from read-only inspection.")
+        response = await self.action(page, "Open " + route_key(destination),
+                                     lambda: page.goto(destination, wait_until="domcontentloaded"))
+        if response and response.ok and self.accepts(page.url):
+            self.visits[page_url(page.url)] = response.status
+        return response
 
     async def step(self, page, name):
         kind, target = STEPS[name]
         if kind == "navigate":
             return await self.goto(page, target)
-        await page.wait_for_load_state("domcontentloaded")
+        await self.bound(page.wait_for_load_state("domcontentloaded"))
         if kind == "fill":
             label, value = target
             field = page.get_by_label(label)
-            if await field.count() != 1:
+            if await self.bound(field.count()) != 1:
                 raise ValueError(f"Sequence did not reach field {label}")
             return await self.action(page, "Enter quantity " + value, lambda: field.fill(value))
         button = page.get_by_role("button", name=target, exact=True)
-        if await button.count() != 1:
+        if await self.bound(button.count()) != 1:
             raise ValueError(f"Sequence did not reach button {target}")
         return await self.action(page, target, button.click)
 
+    def client_route(self, previous, current):
+        before, after = page_url(previous), page_url(current)
+        if after != before and self.accepts(after) and (self.fixture or read_only_url(after)):
+            self.visits.setdefault(after, None)
+            self.transitions.add((before, after))
+
+    async def wait_for_render(self, page):
+        routes = "a[href]:not([download])," + ROUTED_CONTROLS
+        await self.bound(page.evaluate(WAIT_FOR_RENDER, {"routes": routes, "limit": self.render_ms}))
+
     async def inspect(self, page):
+        inventory = await self.bound(page.evaluate(INVENTORY, "a[href]:not([download])," + ROUTED_CONTROLS))
         links = {}
-        for item in await page.locator("a[href]").evaluate_all(
-            """nodes => nodes.slice(0, 100).map(a => ({
-                url: a.href, label: (a.innerText || '').trim().slice(0, 100),
-                workflow: a.dataset.workflow || ''
-            }))"""
-        ):
-            url = urldefrag(item["url"]).url
+        for item in inventory["links"]:
+            url = page_url(item["url"])
             parsed = urlsplit(url)
-            if self.accepts(url) and not parsed.query and not parsed.path.startswith("/session/"):
+            if (self.accepts(url) and not parsed.query and "?" not in parsed.fragment
+                    and not parsed.path.startswith("/session/") and (self.fixture or read_only_url(url))):
                 links[url] = {**item, "url": url}
             if len(links) >= NAVIGATION_LIMIT:
                 break
-        controls = await page.locator("button, input, select, textarea, form").evaluate_all(
-            """nodes => nodes.slice(0, 60).map(node => ({
-                tag: node.tagName.toLowerCase(),
-                label: (node.getAttribute('aria-label') || node.getAttribute('name') ||
-                    node.innerText || '').trim().slice(0, 90)
-            }))"""
-        )
-        return list(links.values()), controls
+        return list(links.values()), inventory["controls"]
 
     async def metric(self, page, selector):
-        text = await page.locator(selector).first.inner_text(timeout=self.config.timeout_ms)
+        text = await self.bound(page.locator(selector).first.inner_text(timeout=self.config.timeout_ms))
         value = float(text.strip())
         if not math.isfinite(value):
             raise ValueError("Expected a finite number in " + selector)
@@ -187,6 +219,6 @@ class Browser:
 
     async def screenshot(self, page, name):
         filename = name + ".png"
-        await page.screenshot(path=self.evidence / filename, timeout=self.config.timeout_ms)
+        await self.bound(page.screenshot(path=self.evidence / filename, timeout=self.config.timeout_ms))
         self.emit("evidence", scenario=name, file=filename, type="screenshot")
         return filename

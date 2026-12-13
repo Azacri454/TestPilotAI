@@ -14,7 +14,7 @@ $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $PWD '.browsers'
 .\.venv\Scripts\python.exe -m testpilot.ui
 ```
 
-Open http://127.0.0.1:8080. The interactive fixture runs at http://127.0.0.1:8081. Agent runs use separate, privately reset fixtures. Use **Agent Workspace → Start mission** to generate a report. In **Settings**, leave the model blank for deterministic planning. For local AI planning, start Ollama on port 11434 and enter an installed model name. TestPilot displays when it falls back to deterministic planning.
+Open http://127.0.0.1:8080. Enter a URL in **Agent Workspace**, confirm permission for the displayed origin, and select **Start mission**. Leave the mission and business requirements blank for automatic discovery. The interactive fixture runs at http://127.0.0.1:8081. Select **Use an isolated Northstar demo fixture** to test a fresh instance of that fixture. In **Settings**, leave the model blank for deterministic planning. For local AI planning, start Ollama on port 11434 and enter an installed model name. TestPilot displays when it falls back to deterministic planning.
 
 Start a separate reference fixture with `python -m testpilot.demo --port 8082 --bugs ""`. The fictional account is `guest@test.invalid`. The built-in fixture never asks for payment data.
 
@@ -26,7 +26,7 @@ Set `TESTPILOT_PORT`, `TESTPILOT_DEMO_PORT` or `TESTPILOT_DATA` before launch to
 
 ## Scope
 
-Generic website inspection supports exact-origin navigation, HTTP observations, DOM discovery and developer-approved numeric DOM invariants. Fixture workflows implement form interactions, concurrent users, network fault injection and test state reset. Pause and stop take effect between scenarios. Reports export HTML and JSON.
+Passive website inspection supports exact-origin navigation, browser evidence and approved numeric invariants. On expressly authorized loopback apps, Safe Interactive Exploration follows semantic controls and Functional Testing adds native form, layout and optional workflow checks. Fixture workflows implement form interactions, concurrent users, network fault injection and test state reset. Pause and stop take effect between scenarios. Reports export HTML and JSON.
 
 - [Architecture](ARCHITECTURE.md)
 - [User guide](docs/USER_GUIDE.md)

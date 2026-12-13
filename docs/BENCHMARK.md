@@ -25,3 +25,18 @@ The command `python -m testpilot.cli --seeds 7 19 --budget 8` completed twelve C
 The six clean reference trials produced zero confirmed findings across 48 primary scenarios. Every seeded finding reproduced on its independent replay. Static risk ordering found the most seeded defects under this budget. Adaptive ordering found more than random, while additional exploration displaced the session recovery check that static selected. The fixture advertises its available workflows early, which can favor the fixed risk baseline. Timings are descriptive because trials shared a workstation with development and verification tasks.
 
 The sample covers one fictional application and two seeds. It does not establish optimal weights or general performance on other sites.
+
+
+## Independent browser audit
+
+Run `python -m pytest -q -s tests/test_audit.py`. The City Library benchmark used Chromium, an isolated fresh site per trial, four primary scenarios and a cap of 100 requests. Seeds 7 and 19 were used for all strategies. Confirmation replays count toward the request cap. The benchmark disabled video and Ollama so it compared search policies.
+
+| Strategy | Confirmed, seed 7 | Confirmed, seed 19 | Requests per trial | URLs discovered per trial |
+| --- | ---: | ---: | ---: | ---: |
+| Random | 0 | 0 | 4 | 7 |
+| Static | 0 | 0 | 4 | 7 |
+| Adaptive | 5 | 5 | 15 | 11 |
+
+Adaptive planning reached the collection after one documentation page and discovered its dependent links. That produced five confirmed findings and also spent requests loading and replaying the collection. Its four visited pages were 36.4% of eleven discovered pages. Random and static each visited four of seven pages (57.1%). The adaptive trials did not have enough primary scenarios to check the two child pages that contained the remaining defects. These results describe the chosen fixtures and budgets.
+
+The wider audit suite tested the defective and reference City Library and Museum Archive variants, including a responsive `<picture>`. Each defective variant reproduced seven findings across six types. The reference variants emitted zero findings. Intentional failures and restricted responses were exercised in the same runs.

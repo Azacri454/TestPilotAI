@@ -22,7 +22,7 @@ def write_reports(store, run, directory):
         if kind == "evidence":
             href = html.escape(data["file"], quote=True)
             items.append(f'<p>Evidence <a href="{href}">{href}</a></p>')
-        if kind in {"bug", "result", "summary", "benchmark", "decision"}:
+        if kind in {"bug", "result", "summary", "benchmark", "decision", "state_graph"}:
             details = html.escape(json.dumps(data, indent=2, ensure_ascii=False))
             items.append(f"<section><h2>{kind.title()}</h2><pre>{details}</pre></section>")
     status = html.escape(document["session"]["status"])

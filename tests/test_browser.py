@@ -48,7 +48,7 @@ def test_seeded_and_reference_browser_workflows(tmp_path):
 def test_scope_blocks_cross_origin_browser_requests(tmp_path):
     async def test():
         with ExitStack() as stack:
-            url, _ = stack.enter_context(fixture(()))
+            url, source = stack.enter_context(fixture(()))
             other, state = stack.enter_context(fixture(()))
             async with async_playwright() as playwright:
                 chromium = await playwright.chromium.launch(args=BROWSER_ARGS)
@@ -57,6 +57,12 @@ def test_scope_blocks_cross_origin_browser_requests(tmp_path):
                     async with browser.session("scope", capture=False) as page:
                         await browser.goto(page, url)
                         await page.evaluate("(url) => fetch(url).catch(() => null)", other)
+                        await page.evaluate("() => fetch('/reserve', {method: 'POST'}).catch(() => null)")
+                        await page.evaluate("() => fetch('/session/expire?action=delete').catch(() => null)")
+                        links, controls = await browser.inspect(page)
+                        assert not any(link["url"].endswith("/checkout") for link in links)
+                        assert any(node["tag"] == "form" and node["method"] == "POST" for node in controls)
+                        assert source.reservations == 0
                         assert not state.users
                         assert browser.requests == 1
                 finally:

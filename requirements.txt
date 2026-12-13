@@ -1,5 +1,7 @@
 nicegui>=3.0,<4
 pydantic>=2.10,<3
+idna>=3,<4
+httpx>=0.28,<1
 playwright>=1.51,<2
 langgraph>=1,<2
 plotly>=6,<7

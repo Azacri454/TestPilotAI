@@ -2,15 +2,17 @@
 import json
 import math
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import networkx as nx
 import plotly.graph_objects as go
 from nicegui import app, ui
+from pydantic import ValidationError
 
 from .controller import ROOT, Controller
 from .demo import BUGS, fixture
-from .model import Config, FAULTS
+from .model import Config, FAULTS, SCAN_MODES, TESTING_MODES, origin_url
 
 DATA = Path(os.environ.get("TESTPILOT_DATA", ROOT / ".testpilot")).resolve()
 DEMO_PORT = int(os.getenv("TESTPILOT_DEMO_PORT", "8081"))
@@ -71,10 +73,24 @@ def download(run, filename, label):
         ui.button(label, icon="download", on_click=lambda: ui.download.file(str(path))).props("flat dense")
 
 
-def config(url, mission, requirements="", **overrides):
+def config(url, mission="", requirements="", **overrides):
     settings = STORE.setting("app", {})
+    settings.pop("authorized", None)
+    settings.pop("allowed_origin", None)
     settings.update(overrides)
     return Config.model_validate({**settings, "url": url, "mission": mission, "requirements": requirements})
+
+
+def validation_message(error):
+    for item in error.errors(include_input=False, include_url=False):
+        field = item["loc"][:1]
+        if field == ("mission",):
+            return "Keep the testing mission to 2,000 characters or fewer."
+        if field == ("requirements",):
+            return "Keep business requirements to 4,000 characters or fewer."
+        if value_error := item.get("ctx", {}).get("error"):
+            return str(value_error)
+    return "Check the mission limits, workflow fields and other test settings."
 
 
 @ui.page("/")
@@ -83,6 +99,8 @@ def home():
     ui.dark_mode(True)
     ui.add_css(STYLE)
     state = {"page": "Dashboard", "run": "", "signature": None}
+    open_findings = set()
+    journal = {"run": "", "seq": 0, "groups": {}, "elapsed": None}
     nav = {}
     with ui.header().classes("items-center h-16 px-5 gap-4"):
         ui.button(icon="menu", on_click=lambda: drawer.toggle()).props("flat round dense").tooltip("Toggle navigation")
@@ -90,7 +108,7 @@ def home():
         ui.label("TestPilot AI").classes("text-lg font-bold")
         ui.space()
         ui.link("Open demo site", DEMO, new_tab=True).classes("text-sm text-primary")
-    with ui.left_drawer(value=None, bordered=True).props("width=218 breakpoint=950").classes("pt-4") as drawer:
+    with ui.left_drawer(value=False, bordered=True).props("width=218 breakpoint=950 show-if-above").classes("pt-4") as drawer:
         for name, icon in NAV.items():
             with ui.item(on_click=lambda name=name: switch(name)).classes("nav") as item:
                 nav[name] = item
@@ -128,8 +146,12 @@ def home():
         try:
             select(callback())
             ui.notify("Session queued", type="positive")
+            return True
+        except ValidationError as error:
+            ui.notify(validation_message(error), type="negative", multi_line=True)
         except (TypeError, ValueError, OSError) as error:
             ui.notify(str(error), type="negative", multi_line=True)
+        return False
 
     def control(action):
         label = "Requested " + action if CORE.control(state["run"], action) else "Select a running session."
@@ -138,19 +160,116 @@ def home():
     def workspace_form():
         with panel():
             title("Launch a testing mission")
-            demo = ui.checkbox("Use an isolated Northstar demo fixture", value=True)
-            url = ui.input("Website URL", value=DEMO).props("outlined dense").classes("w-full")
-            url.bind_enabled_from(demo, "value", backward=lambda value: not value)
-            mission = ui.textarea("Testing mission", value="Prioritize checkout, inventory, room booking and recovery.").props(
+            demo = ui.checkbox("Use an isolated Northstar demo fixture")
+            with ui.column().classes("w-full gap-2") as website:
+                url = ui.input("Website URL", placeholder="https://example.com").props("outlined dense").classes("w-full")
+                scope = ui.label().classes("muted")
+                permission = ui.checkbox("I have permission to inspect this origin")
+                testing_mode = ui.select(TESTING_MODES, value="passive", label="Testing mode").props("outlined dense").classes("w-72")
+                application = ui.checkbox("Authorize interactions on this isolated loopback application").bind_visibility_from(
+                    testing_mode, "value", backward=lambda value: value != "passive")
+                with ui.column().classes("w-full gap-2").bind_visibility_from(
+                        testing_mode, "value", backward=lambda value: value == "functional"):
+                    ui.label("Optional contracts can specify opt-in buttons and expected business outcomes.").classes("muted")
+                    workflows = ui.textarea("Functional workflows (JSON)", placeholder='[{"name":"Preview","path":"/",'
+                        '"button":"#preview","outcome":"#result","expected_text":"Ready","required_field":"#name"}]'
+                        ).props("outlined autogrow").classes("w-full")
+                expected = ui.input("Expected error paths (optional)", placeholder="/examples/intentional-error"
+                                    ).props("outlined dense").classes("w-full")
+            mission = ui.textarea("Testing mission (optional)", placeholder="Leave blank to let TestPilot build a plan.").props(
                 "outlined autogrow").classes("w-full")
-            requirements = ui.textarea("Business requirements").props("outlined autogrow").classes("w-full")
+            requirements = ui.textarea("Business requirements (optional)").props("outlined autogrow").classes("w-full")
+            defaults = STORE.setting("app", {})
+            with ui.row().classes("w-full items-start gap-4"):
+                mode = ui.select({key: profile["label"] for key, profile in SCAN_MODES.items()}, value="smart",
+                                 label="Scan mode").props("outlined dense").classes("w-44")
+                budget = ui.number("Scenario budget", value=defaults.get("max_tests", SCAN_MODES["smart"]["max_tests"]), min=1, max=120, step=1
+                                   ).props("outlined dense").classes("w-40")
+                requests = ui.number("Request budget", value=defaults.get("max_requests", 500), min=10, max=2000, step=1
+                                     ).props("outlined dense").classes("w-40")
+                duration = ui.number("Time limit (seconds)", value=120, min=1, max=1800, step=1
+                                     ).props("outlined dense").classes("w-40")
+                model = ui.input("Ollama model (optional)", value=defaults.get("model", ""),
+                                 placeholder="Deterministic mode").props("outlined dense")
             bug_free = ui.checkbox("Bug-free fixture").bind_visibility_from(demo, "value")
             with ui.row():
-                ui.button("Start mission", icon="play_arrow", on_click=lambda: launch(lambda: CORE.start(
-                    config(DEMO if demo.value else url.value, mission.value, requirements.value),
-                    demo=demo.value, bugs=() if bug_free.value else BUGS))).props("unelevated")
+                ui.button("Start mission", icon="play_arrow", on_click=lambda: start()).props("unelevated")
                 for label, icon in (("Pause", "pause"), ("Resume", "play_circle"), ("Stop", "stop")):
                     ui.button(label, icon=icon, on_click=lambda action=label.lower(): control(action)).props("flat")
+
+        approved = ""
+
+        def update_scope():
+            nonlocal approved
+            website.set_visibility(not demo.value)
+            candidate = ""
+            message = "Enter a URL to see the origin this mission will inspect."
+            if not demo.value and url.value.strip():
+                try:
+                    candidate = origin_url(url.value.strip())
+                    message = f"Mission scope · {candidate} · {TESTING_MODES[testing_mode.value]}"
+                except ValueError as error:
+                    message = str(error)
+            if not candidate or approved != candidate:
+                approved = ""
+                application.set_value(False)
+                permission.set_value(False)
+            permission.set_enabled(bool(candidate))
+            scope.set_text(message)
+
+        def confirm(event):
+            nonlocal approved
+            try:
+                approved = origin_url(url.value.strip()) if event.value and not demo.value else ""
+            except ValueError:
+                approved = ""
+                permission.set_value(False)
+
+        def change_mode(event):
+            profile = SCAN_MODES[event.value]
+            budget.set_value(profile["max_tests"])
+            requests.set_value(profile["max_requests"])
+            duration.set_value(profile["max_duration_s"])
+
+        mode.on_value_change(change_mode)
+
+        def start():
+            def start_run():
+                if any(value is None or value != int(value) for value in (budget.value, requests.value, duration.value)):
+                    raise ValueError("Enter whole numbers for both budgets and the time limit.")
+                options = {"max_tests": int(budget.value), "max_requests": int(requests.value),
+                           "max_duration_s": int(duration.value), "scan_mode": mode.value, "model": model.value.strip()}
+                if demo.value:
+                    cfg = config(DEMO, mission.value, requirements.value, **options)
+                else:
+                    target = url.value.strip()
+                    candidate = origin_url(target)
+                    if not permission.value or approved != candidate:
+                        raise ValueError("Confirm you have permission to inspect the displayed origin.")
+                    selected_mode = testing_mode.value
+                    if selected_mode != "passive" and not application.value:
+                        raise ValueError("Confirm isolated loopback interaction before starting this mode.")
+                    contracts = []
+                    if selected_mode == "functional" and workflows.value.strip():
+                        try:
+                            contracts = json.loads(workflows.value)
+                        except ValueError:
+                            raise ValueError("Enter a JSON list of functional workflows.") from None
+                    cfg = config(target, mission.value, requirements.value, authorized=True, allowed_origin=candidate,
+                                 testing_mode=selected_mode, functional=bool(contracts), workflows=contracts,
+                                 expected_paths=[path.strip() for path in expected.value.split(",") if path.strip()],
+                                 **options)
+                return CORE.start(cfg, demo=demo.value, bugs=() if bug_free.value else BUGS)
+
+            if launch(start_run):
+                permission.set_value(False)
+                application.set_value(False)
+
+        url.on_value_change(lambda _: update_scope())
+        testing_mode.on_value_change(lambda _: (application.set_value(False), update_scope()))
+        demo.on_value_change(lambda _: update_scope())
+        permission.on_value_change(confirm)
+        update_scope()
 
     def lab_form(name):
         multi = name == "Multi-User Lab"
@@ -183,7 +302,7 @@ def home():
             if not values:
                 raise ValueError("Enter at least one integer seed.")
             cfg = config(DEMO, "Prioritize checkout, reservations, stock, recovery and discount", max_tests=int(budget.value),
-                         faults=list(FAULTS), users=2, model="", rules=[])
+                         max_duration_s=1800, faults=list(FAULTS), users=2, model="", rules=[])
             return CORE.start(cfg, seeds=values)
 
     def refresh():
@@ -192,31 +311,40 @@ def home():
         if not state["run"] and runs:
             state["run"] = runs[0]["id"]
         run = state["run"]
-        events = STORE.events(run) if run else []
-        signature = (state["page"], run, len(events), tuple((row["id"], row["status"]) for row in runs))
+        if run != journal["run"]:
+            journal.update(run=run, seq=0, groups={}, elapsed=None)
+        groups = journal["groups"]
+        for event in STORE.events(run, after=journal["seq"]) if run else ():
+            groups.setdefault(event["kind"], []).append(event["data"])
+            journal["seq"] = event["seq"]
+        current = next((row for row in runs if row["id"] == run), None)
+        elapsed = mission_elapsed(current, groups)
+        signature = (state["page"], run, journal["seq"], tuple((row["id"], row["status"]) for row in runs))
         if signature == state["signature"]:
+            if journal["elapsed"] is not None:
+                journal["elapsed"].set_text(elapsed)
             return
         state["signature"] = signature
-        groups = {}
-        for event in events:
-            groups.setdefault(event["kind"], []).append(event["data"])
+        journal["elapsed"] = None
         content.clear()
         with content:
             if runs and state["page"] != "Dashboard":
-                choices = {row["id"]: f"{row['created'][:16]} UTC · {row['config']['mission'][:44]} · {row['status']}"
+                choices = {row["id"]: f"{row['created'][:16]} UTC · {(row['config'].get('mission') or 'Automatic discovery')[:44]} · {row['status']}"
                            for row in runs}
                 ui.select(choices, value=run, label="Session", on_change=lambda event: select(event.value)).props(
                     "outlined dense").classes("w-full max-w-xl")
             views = {"Dashboard": lambda: dashboard(runs, switch),
-                     "Agent Workspace": lambda: workspace(run, groups),
+                     "Agent Workspace": lambda: workspace(run, groups, current, open_findings, elapsed),
                      "Test Cases": lambda: test_cases(groups), "Bug Center": lambda: bug_center(run, groups),
                      "Multi-User Lab": lambda: lab_view(groups, True), "Chaos Lab": lambda: lab_view(groups, False),
                      "Site Map": lambda: site_map(groups), "Benchmark": lambda: benchmark_view(run, groups),
                      "Reports": lambda: reports(run, groups), "Settings": lambda: None}
-            views[state["page"]]()
+            result = views[state["page"]]()
+            if state["page"] == "Agent Workspace":
+                journal["elapsed"] = result
 
     switch("Dashboard")
-    ui.timer(1.0, refresh)
+    ui.timer(0.5, refresh)
 
 
 def settings_form(current_run):
@@ -234,10 +362,6 @@ def settings_form(current_run):
                            value=", ".join(map(str, settings.get("weights", [0.4, 0.3, 0.2, 0.1])))).props(
                                "outlined dense").classes("w-full")
         recording = ui.checkbox("Record browser video", value=settings.get("recording", True))
-        title("Authorized scope")
-        allowed = ui.input("Approved external origin", value=settings.get("allowed_origin", "")).props(
-            "outlined dense").classes("w-full")
-        authorized = ui.checkbox("I am authorized to inspect this origin", value=settings.get("authorized", False))
         title("Business invariants", "Review and set approved to true before running a numeric DOM rule.")
         rules = ui.textarea("Business rules JSON", value=json.dumps(settings.get("rules", []), indent=2),
                             placeholder='[{"name":"Stock","path":"/catalog","selector":"#stock","op":"ge","expected":0,"approved":true}]'
@@ -258,11 +382,16 @@ def settings_form(current_run):
     def save():
         try:
             cfg = Config(url=DEMO, mission="Validate settings", model=model.value.strip(), rules=json.loads(rules.value),
-                         authorized=authorized.value, allowed_origin=allowed.value.strip(), recording=recording.value,
+                         recording=recording.value,
                          weights=tuple(float(value) for value in weights.value.split(",")),
                          **{key: int(widget.value) for key, widget in fields.items()})
-            STORE.save("app", cfg.model_dump(mode="json", exclude={"url", "mission", "requirements", "users", "faults"}))
+            STORE.save("app", cfg.model_dump(mode="json", exclude={
+                "url", "mission", "requirements", "users", "faults", "authorized", "allowed_origin",
+                "testing_mode", "functional", "workflows", "expected_paths",
+            }))
             ui.notify("Settings saved", type="positive")
+        except ValidationError as error:
+            ui.notify(validation_message(error), type="negative")
         except (ValueError, TypeError, OSError) as error:
             ui.notify(str(error), type="negative", multi_line=True)
 
@@ -277,7 +406,7 @@ def dashboard(runs, switch):
     metrics = [
         ("Tests executed", sum(row["tests"] for row in summaries)), ("Passed", sum(row["passed"] for row in summaries)),
         ("Failed", sum(row["failed"] for row in summaries)), ("Confirmed bugs", sum(len(row["confirmed"]) for row in summaries)),
-        ("Latest coverage", f"{latest['coverage']:g}%" if latest else "—"),
+        ("Known URLs visited", f"{latest['coverage']:g}%" if latest else "—"),
         ("Latest resilience", f"{latest['resilience']:g}%" if latest.get("resilience") is not None else "—"),
     ]
     with ui.row().classes("w-full items-center justify-between"):
@@ -307,15 +436,99 @@ def dashboard(runs, switch):
 
 def session_table(runs):
     table([("created", "Started (UTC)"), ("mission", "Mission"), ("status", "Status")],
-          [{"created": row["created"][:16], "mission": row["config"]["mission"], "status": row["status"]}
+          [{"created": row["created"][:16], "mission": row["config"].get("mission") or "Automatic discovery", "status": row["status"]}
            for row in runs])
 
 
-def workspace(run, groups):
+def mission_elapsed(current, groups):
+    if not current:
+        return ""
+    terminal = groups.get("finish") or groups.get("summary") or [{}]
+    seconds = terminal[-1].get("seconds")
+    if current["status"] in {"queued", "running"}:
+        seconds = (datetime.now(timezone.utc) - datetime.fromisoformat(current["created"])).total_seconds()
+    return f"Elapsed {max(0, int(seconds))} s" if seconds is not None else ""
+
+
+FINISH_LABELS = {
+    "exploration_exhausted": "All discovered in-scope routes checked",
+    "scenario_budget": "Scenario budget reached",
+    "request_budget": "Request budget reached",
+    "mission_timeout": "Mission time limit reached",
+    "stopped": "Stopped by operator",
+}
+
+
+def workspace(run, groups, current, open_findings, elapsed):
     decisions = groups.get("decision", [])
     messages = groups.get("message", [])
     plans = groups.get("plan", [])
     screenshots = [item for item in groups.get("evidence", []) if item["type"] == "screenshot"]
+    bugs = groups.get("bug", [])
+    known = {bug.get("signature") for bug in bugs}
+    pending = [{**item, "confirmed": False, "screenshot": result.get("screenshot")}
+               for result in groups.get("result", []) for item in result.get("findings", [])
+               if item["signature"] not in known]
+    def set_open(event, key):
+        if event.value:
+            open_findings.add(key)
+        else:
+            open_findings.discard(key)
+
+    clock = None
+    if current:
+        with panel():
+            with ui.row().classes("w-full justify-between items-center"):
+                title("Mission progress")
+                ui.badge(current["status"].replace("_", " ").capitalize(), color="blue-grey-8")
+            clock = ui.label(elapsed).classes("muted")
+            finish = (groups.get("summary") or groups.get("finish") or [{}])[-1].get("finish_reason")
+            if finish == "exploration_exhausted" and current["config"].get("testing_mode", "passive") != "passive":
+                ui.label("Authorized route and state exploration queue exhausted").classes("text-primary")
+            elif finish in FINISH_LABELS:
+                ui.label(FINISH_LABELS[finish]).classes("text-primary")
+            elif current["status"] in {"queued", "running"}:
+                actions = groups.get("action", [])
+                messages = groups.get("message", [])
+                latest = actions[-1]["name"] if actions else "Open browser"
+                if messages and messages[-1]["role"] == "Operator":
+                    latest = messages[-1]["text"]
+                ui.label(f"Current action · {latest}").classes("text-primary")
+            if not current["config"].get("benchmark"):
+                results = len(groups.get("result", []))
+                limit = current["config"].get("max_tests", 14)
+                ui.label(f"{results} scenarios executed · budget of {limit}")
+                snapshot = (groups.get("summary") or groups.get("result") or [{}])[-1]
+                if "requests" in snapshot:
+                    ui.label(f"{snapshot['requests']} requests used · budget of {current['config']['max_requests']}").classes("muted")
+                ui.linear_progress(value=min(results / limit, 1)).props("rounded")
+            nodes = groups.get("graph", [{}])[-1].get("nodes", [])
+            confirmed = sum(bug["confirmed"] for bug in bugs)
+            ui.label(f"{sum(bool(node['visited']) for node in nodes)} of {len(nodes)} discovered pages visited"
+                     f" · {confirmed} confirmed bugs · {len(bugs) - confirmed} suspected").classes("muted")
+    coverage = groups.get("state_progress", [{}])[-1]
+    if coverage:
+        with panel():
+            title("Application coverage")
+            navigation = coverage["navigation"]
+            ui.label(f"{navigation['targets_checked']} of {navigation['targets']} navigation destinations visited")
+            ui.label(f"{coverage['states']} distinct states observed · {coverage['transitions']} observed interactions")
+            for key, label in (("interactions", "Controls"), ("functional", "Generated form and layout checks")):
+                values = " · ".join(f"{count} {status}" for status, count in coverage[key].items())
+                ui.label(f"{label} · {values}").classes("muted")
+            if approved_checks := coverage.get("approved_checks"):
+                with ui.expansion("Approved workflows and invariants").classes("w-full"):
+                    table([("name", "Functional test"), ("status", "Status")], approved_checks)
+            if graph := groups.get("state_graph", []):
+                rows = [{"state": node["id"][:8], "page": node["url"], **check}
+                        for node in graph[-1]["nodes"] for check in node["checks"].values()]
+                with ui.expansion("Controls by state").classes("w-full"):
+                    table([("state", "State"), ("page", "State URL"), ("name", "Functionality"),
+                           ("status", "Status"), ("outcome", "Outcome")], rows)
+                with ui.expansion("Observed state transitions").classes("w-full"):
+                    transitions = [{**edge, "source": edge["source"][:8], "target": edge["target"][:8]}
+                                   for edge in graph[-1]["edges"]]
+                    table([("source", "From state"), ("action", "Interaction"), ("target", "To state")], transitions)
     with ui.grid().classes("w-full grid-cols-1 lg:grid-cols-2 gap-4"):
         with panel():
             title("Browser workspace")
@@ -328,7 +541,8 @@ def workspace(run, groups):
         with panel():
             title("Agent activity")
             if messages:
-                ui.badge(messages[-1].get("mode", messages[0].get("mode", "Deterministic")), color="blue-grey-8")
+                mode = next((row["mode"] for row in reversed(messages) if row.get("mode")), "Deterministic")
+                ui.badge(mode, color="blue-grey-8")
             for row in messages[-5:]:
                 ui.label(f"{row['role']} · {row['text']}").classes("log-row")
             if decisions:
@@ -340,13 +554,53 @@ def workspace(run, groups):
                 ui.label("Launch a mission to see agent messages.").classes("muted")
         with panel():
             title("Current testing plan")
+            for objective in groups.get("mission_plan", [{}])[-1].get("objectives", []):
+                ui.label(objective).classes("muted")
             table([("title", "Scenario"), ("score", "Priority")], plans[-1]["scenarios"][:10] if plans else [])
+        with panel():
+            title("Detected bugs")
+            if not bugs and not pending:
+                ui.label("No bugs detected for this mission yet.").classes("muted")
+            for bug in (bugs + pending)[-8:]:
+                key = (run, bug.get("signature") or bug["key"])
+                with ui.expansion(bug["title"], icon="bug_report", value=key in open_findings,
+                                  on_value_change=lambda event, key=key: set_open(event, key)).classes("w-full"):
+                    status = ("Awaiting replay" if bug.get("signature") and bug["signature"] not in known else
+                              "Confirmed" if bug["confirmed"] else "Suspected")
+                    ui.badge(status, color="blue-grey-8")
+                    if bug.get("target"):
+                        ui.label(bug["target"]).classes("mono")
+                    if bug.get("source"):
+                        ui.label(f"Discovered from {bug['source']}").classes("muted")
+                    ui.label(f"Observed · {bug['actual']}")
+                    ui.label(f"Expected · {bug['expected']}")
+                    if bug.get("screenshot"):
+                        ui.image(f"/evidence/{run}/{bug['screenshot']}").classes("w-full").props("fit=contain")
+        with panel():
+            title("Discovered forms and functionality")
+            show_inventory(groups)
         with panel():
             title("Execution log")
             for action in groups.get("action", [])[-12:]:
                 ui.label(action["name"]).classes("log-row mono text-sm")
             if not groups.get("action"):
                 ui.label("No browser actions recorded.").classes("muted")
+    return clock
+
+
+def show_inventory(groups):
+    rows = []
+    for result in reversed(groups.get("result", [])):
+        page = result.get("page_title") or result.get("scenario", {}).get("title", "")
+        for control in result.get("controls", []):
+            if control["tag"] == "form" or control.get("label"):
+                rows.append({
+                    "page": page,
+                    "kind": control.get("role") or control["tag"],
+                    "label": control.get("label") or "Unlabeled form",
+                    "method": control.get("method", ""),
+                })
+    table([("page", "Page"), ("kind", "Element"), ("label", "Name"), ("method", "Form method")], rows)
 
 
 def test_cases(groups):

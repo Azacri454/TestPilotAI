@@ -49,17 +49,84 @@ def test_nicegui_mission_to_report(tmp_path):
                     expect(page.get_by_text("Recent test outcomes")).to_be_visible(timeout=15000)
                     page.get_by_role("button", name="New mission").click()
                     expect(page.get_by_text("Launch a testing mission")).to_be_visible()
-                    page.get_by_role("button", name="Start mission").click()
+                    scan_mode = page.get_by_role("combobox", name="Scan mode")
+                    scan_mode.click()
+                    page.get_by_role("option", name="Quick Scan").click()
+                    expect(page.get_by_role("spinbutton", name="Scenario budget")).to_have_value("8")
+                    expect(page.get_by_role("spinbutton", name="Time limit (seconds)")).to_have_value("35")
+                    scan_mode.click()
+                    page.get_by_role("option", name="Smart Scan").click()
                     journal = Store(database)
-                    deadline = time.monotonic() + 180
-                    runs = journal.runs()
-                    while not runs or runs[0]["status"] in {"queued", "running"}:
-                        assert time.monotonic() < deadline, (tmp_path / "ui.log").read_text(errors="replace")
-                        page.wait_for_timeout(500)
-                        runs = journal.runs()
-                    run = runs[0]["id"]
+                    site = f"http://127.0.0.1:{demo}"
+                    journal.save("app", {"authorized": True, "allowed_origin": site})
+                    url = page.get_by_role("textbox", name="Website URL")
+                    permission = page.get_by_role("checkbox", name="I have permission to inspect this origin")
+                    start = page.get_by_role("button", name="Start mission")
+                    url.fill("example.com")
+                    expect(page.get_by_text("Enter a website URL beginning with http:// or https://.")).to_be_visible()
+                    expect(permission).to_be_disabled()
+                    url.fill(site + "/catalog")
+                    expect(page.get_by_text(f"Mission scope · {site} · Passive Inspection")).to_be_visible()
+                    start.click()
+                    expect(page.get_by_text("Confirm you have permission to inspect the displayed origin.")).to_be_visible()
+                    assert not journal.runs()
+                    permission.click()
+                    expect(permission).to_be_checked()
+                    url.fill(target)
+                    expect(permission).not_to_be_checked()
+                    url.fill(site + "/catalog")
+                    expect(page.get_by_text(f"Mission scope · {site} · Passive Inspection")).to_be_visible()
+                    permission.click()
+                    start.click()
+                    expect(permission).not_to_be_checked()
+
+                    def completed_run():
+                        deadline = time.monotonic() + 180
+                        while True:
+                            runs = journal.runs()
+                            if runs and runs[0]["status"] not in {"queued", "running"}:
+                                return runs[0]
+                            assert time.monotonic() < deadline, (tmp_path / "ui.log").read_text(errors="replace")
+                            page.wait_for_timeout(500)
+
+                    website = completed_run()
+                    assert website["status"] == "complete", website
+                    assert website["config"]["allowed_origin"] == site
+                    assert website["config"]["authorized"] is True
+                    assert website["config"]["mission"] == website["config"]["requirements"] == ""
+                    assert website["config"]["fixture"] is False
+                    events = journal.events(website["id"])
+                    assert any(event["kind"] == "mission_plan" for event in events)
+                    assert len([event for event in events if event["kind"] == "result"]) > 1
+                    assert all(event["kind"] not in {"fault", "participant"} for event in events)
+                    expect(page.get_by_text("Mission progress")).to_be_visible()
+                    expect(page.get_by_text("Elapsed", exact=False)).to_be_visible()
+                    expect(page.get_by_text("All discovered in-scope routes checked", exact=True)).to_be_visible()
+                    expect(page.get_by_text("Discovered forms and functionality")).to_be_visible()
+                    assert any(control["label"] == "Add to cart"
+                               for event in events if event["kind"] == "result"
+                               for control in event["data"].get("controls", []))
+
+                    testing_mode = page.get_by_role("combobox", name="Testing mode")
+                    testing_mode.click()
+                    page.get_by_role("option", name="Safe Interactive Exploration").click()
+                    expect(page.get_by_role("checkbox", name="Authorize interactions on this isolated loopback application")
+                           ).not_to_be_checked()
+                    expect(page.get_by_text(f"Mission scope · {site} · Safe Interactive Exploration")).to_be_visible()
+                    testing_mode.click()
+                    page.get_by_role("option", name="Passive Inspection").click()
+                    page.get_by_role("checkbox", name="Use an isolated Northstar demo fixture").click()
+                    expect(url).to_be_hidden()
+                    start.click()
+                    expect(page.get_by_text("Session queued")).to_be_visible()
+                    latest = completed_run()
+                    run = latest["id"]
                     evidence = tmp_path / "evidence" / run
-                    assert runs[0]["status"] == "complete", (evidence / "worker.log").read_text(errors="replace")
+                    assert run != website["id"]
+                    assert latest["config"]["fixture"] is True
+                    assert latest["status"] == "complete", (evidence / "worker.log").read_text(errors="replace")
+                    expect(page.get_by_text("Detected bugs", exact=True)).to_be_visible()
+                    expect(page.get_by_text("One order per cart", exact=True).first).to_be_visible(timeout=15000)
                     expect(page.locator("img").first).to_be_visible(timeout=15000)
                     page.screenshot(path=tmp_path / "workspace.png")
                     for section in ("Test Cases", "Bug Center", "Multi-User Lab", "Chaos Lab", "Site Map", "Benchmark",

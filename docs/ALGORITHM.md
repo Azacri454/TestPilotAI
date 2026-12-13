@@ -21,3 +21,8 @@ Random selection uses a seeded generator over available cases. The static baseli
 Coverage-based regression prioritization has ordered suites using total coverage, incremental coverage and estimates of fault detection. TestPilot applies a related idea to browser-discovered workflows, incorporating mission terms, path-level failure history and estimated action cost. [Rothermel et al., 2001](https://digitalcommons.unl.edu/csearticles/9/)
 
 TestPilot's bounded reduction uses chunk removal and same-signature replay. The finite attempt budget means that a reported reduction may still contain removable actions. [Zeller and Hildebrandt, 2002](https://www.st.cs.uni-saarland.de/publications/files/zeller-tse-2002.pdf)
+
+
+For a generic website, the coverage term also discounts sections already visited. The first URL path segment identifies the section, and each previous visit in that section contributes 0.38 to the coverage denominator. Fresh candidates discovered on a page with observed issues receive an 11–22 point risk boost, bounded by the existing 100-point scale. Static planning retains original scenario risk, and seeded random chooses from the same available candidates.
+
+When selected, the local Ollama model sees bounded candidate descriptions and observed evidence categories. A structured response can score known scenarios and recommend one known candidate with a short rationale. Valid model risk scores contribute 45% of a candidate's base risk blend. The recommendation adds nine risk points. The final decision records the resulting score and the rationale when the recommendation is followed. The model has no role in confirming findings.
