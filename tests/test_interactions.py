@@ -3,6 +3,7 @@ import json
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 from playwright.async_api import async_playwright
@@ -158,9 +159,122 @@ def test_opted_in_authentication_workflow_uses_fictional_fields(tmp_path):
     asyncio.run(test())
 
 
-@pytest.mark.parametrize("mode", ("interactive", "functional"))
-def test_stateful_modes_require_approved_loopback(mode):
+def test_interactive_requires_approval_and_derives_exact_origin():
+    url = "https://example.test:8443/start#/view"
+    cfg = Config(url=url, authorized=True, testing_mode="interactive")
+    assert cfg.allowed_origin == "https://example.test:8443"
+    assert cfg.restricted_interaction
+    with pytest.raises(ValueError, match="exact website origin"):
+        Config(url=url, testing_mode="interactive")
+    with pytest.raises(ValueError, match="exact website origin"):
+        Config(url=url, authorized=True, allowed_origin="https://example.test", testing_mode="interactive")
+
+
+def test_functional_mode_still_requires_approved_loopback():
     with pytest.raises(ValueError, match="loopback"):
-        Config(url="https://example.test", authorized=True, allowed_origin="https://example.test", testing_mode=mode)
+        Config(url="https://example.test", authorized=True, allowed_origin="https://example.test", testing_mode="functional")
     with pytest.raises(ValueError, match="loopback"):
-        Config(url="http://127.0.0.1", testing_mode=mode)
+        Config(url="http://127.0.0.1", testing_mode="functional")
+
+def test_external_read_only_interactions_in_chromium(tmp_path):
+    # A real HTTP proxy serves a reserved DNS name without contacting a public application.
+    traffic = []
+    body = """<!doctype html><title>Community studio</title>
+    <main><h1>Community studio</h1>
+    <nav><button aria-expanded="false" aria-controls="sections"
+      onclick="sections.hidden=!sections.hidden;this.setAttribute('aria-expanded',String(!sections.hidden))">Sections</button>
+    <div id="sections" hidden role="menu"><button role="menuitem"
+      onclick="history.pushState({}, '', '/program');this.closest('nav').hidden=true;panel.hidden=false">Program</button></div></nav>
+    <section hidden id="panel"><div role="tablist"><button role="tab" aria-selected="false"
+      onclick="this.setAttribute('aria-selected','true');schedule.hidden=false">Workshops</button></div>
+    <button hidden id="schedule" aria-haspopup="dialog"
+      onclick="document.querySelector('dialog').showModal()">Open schedule</button></section>
+    <dialog aria-label="Schedule"><h2>Workshop schedule</h2><a href="/guide">Read guide</a></dialog>
+    <button onclick="fetch('/opaque-get').catch(() => {})">View availability</button>
+    <button onclick="fetch('/opaque-post', {method:'POST'}).catch(() => {})">View reservation</button>
+    <button onclick="window.open('http://outside.example.test/scope')">Open preview</button>
+    <button disabled>Show members</button>
+    <button>View opening hours</button>
+    <button data-route="/opaque-removal">Delete membership</button>
+    <button>Continue</button>
+    <form><input aria-label="Notes"><button type="button" data-route="/opaque-form-route">View selections</button>
+      <button formaction="/opaque-submit">Open summary</button></form>
+    <a href="http://studio.example.test:81/other-port">Other port</a>
+    </main>"""
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_CONNECT(self):
+            if self.path != "studio.example.test:80":
+                traffic.append((self.command, self.path, ""))
+                self.send_error(403)
+                return
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            self.close_connection = False
+
+        def do_GET(self):
+            address = urlsplit(self.path)
+            traffic.append((self.command, address.netloc or self.headers.get("Host"), address.path))
+            if address.path == "/":
+                page = body
+            elif address.path == "/guide":
+                page = "<!doctype html><title>Guide</title><h1>Workshop guide</h1>"
+            else:
+                self.send_error(404)
+                return
+            payload = page.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_POST = do_GET
+
+    async def run(port):
+        async with async_playwright() as playwright:
+            chromium = await playwright.chromium.launch(
+                args=BROWSER_ARGS, proxy={"server": f"http://127.0.0.1:{port}"})
+            try:
+                cfg = Config(url="http://studio.example.test/", authorized=True, testing_mode="interactive",
+                             max_tests=30, max_duration_s=100, timeout_ms=5000, recording=False)
+                store = Store(tmp_path / "journal.sqlite")
+                run_id = store.create(cfg.model_dump(mode="json"))
+                summary = await Engine(chromium, cfg, store, run_id, tmp_path).execute()
+                return summary, store.events(run_id)
+            finally:
+                await chromium.close()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            summary, events = asyncio.run(run(proxy.server_port))
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+    graphs = [event["data"] for event in events if event["kind"] == "state_graph"]
+    assert graphs, (summary, traffic, [event for event in events if event["kind"] == "result"])
+    graph = graphs[-1]
+    checks = [check for node in graph["nodes"] for check in node["checks"].values()]
+    assert {edge["action"] for edge in graph["edges"]} >= {"Sections", "Program", "Workshops", "Open schedule"}, (graph, traffic)
+    assert all(edge["source"] != edge["target"] for edge in graph["edges"])
+    assert any(node["url"] == "http://studio.example.test/program" and node["dialogs"] for node in graph["nodes"])
+    assert not summary["confirmed"], summary
+    assert summary["finish_reason"] == "exploration_exhausted", summary
+    assert ("GET", "studio.example.test", "/guide") in traffic
+    assert set(traffic) <= {("GET", "studio.example.test", "/"), ("GET", "studio.example.test", "/guide")}
+    for name in ("View availability", "View reservation", "Open preview"):
+        assert any(check["name"] == name and check["status"] == "skipped" and "attempted" in check["outcome"]
+                   for check in checks), (name, checks)
+    for name in ("Notes", "View selections", "Open summary", "Continue", "Delete membership", "Other port"):
+        assert any(check["name"] == name and check["status"] == "skipped" for check in checks), (name, checks)
+    assert any(check["name"] == "Show members" and check["status"] == "inaccessible" for check in checks)
+    assert any(check["name"] == "View opening hours" and check["status"] == "tested"
+               and check["outcome"] == "No observable state change" for check in checks)
+    assert any(event["kind"] == "evidence" and (tmp_path / event["data"]["file"]).is_file() for event in events)
+    print(json.dumps({key: summary[key] for key in ("seconds", "visited", "state_coverage", "confirmed")}))

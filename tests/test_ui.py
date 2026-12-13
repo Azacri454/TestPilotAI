@@ -1,4 +1,5 @@
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -10,6 +11,8 @@ from playwright.sync_api import expect, sync_playwright
 
 from testpilot.controller import ROOT
 from testpilot.store import Store
+
+from tests.test_interactions import application
 
 
 def spare_ports():
@@ -25,7 +28,7 @@ def test_nicegui_mission_to_report(tmp_path):
     env = {**os.environ, "TESTPILOT_PORT": str(port), "TESTPILOT_DEMO_PORT": str(demo), "TESTPILOT_DATA": str(tmp_path)}
     env.pop("PYTEST_CURRENT_TEST", None)
     target = f"http://127.0.0.1:{port}/"
-    with (tmp_path / "ui.log").open("wb") as log:
+    with application() as (app_url, writes), (tmp_path / "ui.log").open("wb") as log:
         process = subprocess.Popen([sys.executable, "-m", "testpilot.ui"], cwd=ROOT, env=env, stdout=log,
                                    stderr=subprocess.STDOUT)
         try:
@@ -110,13 +113,32 @@ def test_nicegui_mission_to_report(tmp_path):
                     testing_mode = page.get_by_role("combobox", name="Testing mode")
                     testing_mode.click()
                     page.get_by_role("option", name="Safe Interactive Exploration").click()
-                    expect(page.get_by_role("checkbox", name="Authorize interactions on this isolated loopback application")
-                           ).not_to_be_checked()
-                    expect(page.get_by_text(f"Mission scope · {site} · Safe Interactive Exploration")).to_be_visible()
+                    interaction = page.get_by_role("checkbox", name="Authorize read-only interactions on this origin")
+                    expect(interaction).not_to_be_checked()
+                    external_url = app_url.replace("127.0.0.1", "localhost")
+                    scope = external_url.rstrip("/")
+                    url.fill(external_url)
+                    expect(page.get_by_text(f"Mission scope · {scope} · Safe Interactive Exploration")).to_be_visible()
+                    permission.click()
+                    start.click()
+                    expect(page.get_by_text("Confirm read-only interactions for the displayed origin before starting.")).to_be_visible()
+                    assert len(journal.runs()) == 1
+                    interaction.click()
+                    page.get_by_role("spinbutton", name="Scenario budget").fill("8")
+                    start.click()
+                    expect(interaction).not_to_be_checked()
+                    external = completed_run()
+                    assert external["id"] != website["id"] and external["status"] == "complete", external
+                    assert external["config"]["allowed_origin"] == scope and external["config"]["testing_mode"] == "interactive"
+                    assert not writes
+                    expect(page.get_by_text("Application coverage", exact=True)).to_be_visible()
+                    expect(page.get_by_text(re.compile(r"^Tested functionalities \("))).to_be_visible()
+                    expect(page.get_by_text(re.compile(r"^Skipped functionalities \("))).to_be_visible()
                     testing_mode.click()
                     page.get_by_role("option", name="Passive Inspection").click()
                     page.get_by_role("checkbox", name="Use an isolated Northstar demo fixture").click()
                     expect(url).to_be_hidden()
+                    page.get_by_role("spinbutton", name="Scenario budget").fill("25")
                     start.click()
                     expect(page.get_by_text("Session queued")).to_be_visible()
                     latest = completed_run()

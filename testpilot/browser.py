@@ -3,6 +3,7 @@
 import asyncio
 import math
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
@@ -10,7 +11,7 @@ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from playwright.async_api import Error as BrowserError
 
 from .model import OPERATORS, SCAN_MODES, origin
-from .navigation import INVENTORY, ROUTED_CONTROLS, WAIT_FOR_RENDER, page_url, route_fragment, route_key
+from .navigation import INVENTORY, ROUTED_CONTROLS, WAIT_FOR_RENDER, mutation_label, page_url, route_fragment, route_key
 
 POSTS = frozenset({"/add", "/discount", "/order", "/reserve", "/login"})
 NAVIGATION_LIMIT = 45
@@ -42,6 +43,12 @@ STEPS = {
 }
 
 
+@dataclass
+class InteractionGuard:
+    armed: bool = False
+    blocked: str = ""
+
+
 class Browser:
     def __init__(self, chromium, config, evidence: Path, emit, fixture=False):
         self.chromium = chromium
@@ -56,6 +63,7 @@ class Browser:
         self.rate_lock = asyncio.Lock()
         self.visits = {}
         self.transitions = set()
+        self.interaction_guards = {}
 
     @property
     def render_ms(self):
@@ -71,7 +79,18 @@ class Browser:
         except ValueError:
             return False
 
-    async def guard(self, route):
+    async def block_interaction_request(self, route, interaction):
+        if interaction is None or not interaction.armed:
+            return False
+        reason = ("The control attempted a network request during read-only interaction."
+                  if self.accepts(route.request.url) else "The control attempted a request outside the approved origin.")
+        interaction.blocked = interaction.blocked or reason
+        await self.bound(route.abort("blockedbyclient"))
+        return True
+
+    async def guard(self, route, interaction=None):
+        if await self.block_interaction_request(route, interaction):
+            return
         request = route.request
         path = urlsplit(request.url).path
         method = request.method
@@ -89,6 +108,8 @@ class Browser:
             delay = self.next_request - monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+            if await self.block_interaction_request(route, interaction):
+                return
             self.next_request = monotonic() + 1 / self.config.requests_per_second
             self.requests += 1
         if self.fixture:
@@ -119,10 +140,22 @@ class Browser:
             options["record_video_size"] = {"width": 800, "height": 528}
         context = await self.bound(self.chromium.new_context(**options))
         page = None
+        interaction = InteractionGuard() if self.config.restricted_interaction else None
+
+        async def route_request(route):
+            await self.guard(route, interaction)
+
+        async def reject_socket(socket):
+            if interaction and interaction.armed:
+                interaction.blocked = interaction.blocked or "The control attempted a WebSocket connection during read-only interaction."
+            await self.bound(socket.close(code=1008, reason="Scope policy"))
+
         try:
-            await self.bound(context.route("**/*", self.guard))
-            await self.bound(context.route_web_socket("**/*", lambda ws: ws.close(code=1008, reason="Scope policy")))
+            await self.bound(context.route("**/*", route_request))
+            await self.bound(context.route_web_socket("**/*", reject_socket))
             page = await self.bound(context.new_page())
+            if interaction is not None:
+                self.interaction_guards[page] = interaction
             page.set_default_timeout(self.config.timeout_ms)
             page.set_default_navigation_timeout(self.config.timeout_ms)
             current = None
@@ -141,6 +174,7 @@ class Browser:
             page.on("response", record_navigation)
             yield page
         finally:
+            self.interaction_guards.pop(page, None)
             with suppress(TimeoutError, BrowserError):
                 await self.bound(context.close(), seconds=2)
             if page is not None and page.video is not None:
@@ -148,6 +182,14 @@ class Browser:
                     video = Path(await self.bound(page.video.path(), seconds=2))
                     if video.is_file():
                         self.emit("evidence", scenario=label, file=video.name, type="video")
+
+    async def arm_interaction(self, page):
+        interaction = self.interaction_guards[page]
+        if not interaction.armed:
+            interaction.armed = True
+            # Keep egress disabled for the rest of this disposable context, including delayed callbacks.
+            await self.bound(page.context.set_offline(True))
+        return interaction
 
     async def action(self, page, name, operation):
         self.actions += 1
@@ -196,6 +238,9 @@ class Browser:
         inventory = await self.bound(page.evaluate(INVENTORY, "a[href]:not([download])," + ROUTED_CONTROLS))
         links = {}
         for item in inventory["links"]:
+            eligible = item.pop("interactive_candidate")
+            if self.config.restricted_interaction and (not eligible or mutation_label(item["label"])):
+                continue
             url = page_url(item["url"])
             parsed = urlsplit(url)
             if (self.accepts(url) and not parsed.query and "?" not in parsed.fragment

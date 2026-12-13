@@ -166,8 +166,11 @@ def home():
                 scope = ui.label().classes("muted")
                 permission = ui.checkbox("I have permission to inspect this origin")
                 testing_mode = ui.select(TESTING_MODES, value="passive", label="Testing mode").props("outlined dense").classes("w-72")
-                application = ui.checkbox("Authorize interactions on this isolated loopback application").bind_visibility_from(
+                application = ui.checkbox().bind_visibility_from(
                     testing_mode, "value", backward=lambda value: value != "passive")
+                ui.label("External interactions explore state in the browser with network access blocked during clicks. "
+                         "Forms and actions that may change data are skipped.").classes("muted").bind_visibility_from(
+                    testing_mode, "value", backward=lambda value: value == "interactive")
                 with ui.column().classes("w-full gap-2").bind_visibility_from(
                         testing_mode, "value", backward=lambda value: value == "functional"):
                     ui.label("Optional contracts can specify opt-in buttons and expected business outcomes.").classes("muted")
@@ -215,6 +218,8 @@ def home():
                 application.set_value(False)
                 permission.set_value(False)
             permission.set_enabled(bool(candidate))
+            application.set_text("Authorize isolated loopback functional testing" if testing_mode.value == "functional"
+                                 else "Authorize read-only interactions on this origin")
             scope.set_text(message)
 
         def confirm(event):
@@ -248,7 +253,8 @@ def home():
                         raise ValueError("Confirm you have permission to inspect the displayed origin.")
                     selected_mode = testing_mode.value
                     if selected_mode != "passive" and not application.value:
-                        raise ValueError("Confirm isolated loopback interaction before starting this mode.")
+                        raise ValueError("Confirm isolated loopback functional testing before starting." if selected_mode == "functional"
+                                         else "Confirm read-only interactions for the displayed origin before starting.")
                     contracts = []
                     if selected_mode == "functional" and workflows.value.strip():
                         try:
@@ -522,9 +528,12 @@ def workspace(run, groups, current, open_findings, elapsed):
             if graph := groups.get("state_graph", []):
                 rows = [{"state": node["id"][:8], "page": node["url"], **check}
                         for node in graph[-1]["nodes"] for check in node["checks"].values()]
-                with ui.expansion("Controls by state").classes("w-full"):
-                    table([("state", "State"), ("page", "State URL"), ("name", "Functionality"),
-                           ("status", "Status"), ("outcome", "Outcome")], rows)
+                columns = [("state", "State"), ("page", "State URL"), ("name", "Functionality"), ("outcome", "Outcome")]
+                for status in ("tested", "skipped", "inaccessible", "untested"):
+                    matching = [row for row in rows if row["status"] == status]
+                    if matching:
+                        with ui.expansion(f"{status.capitalize()} functionalities ({len(matching)})").classes("w-full"):
+                            table(columns, matching)
                 with ui.expansion("Observed state transitions").classes("w-full"):
                     transitions = [{**edge, "source": edge["source"][:8], "target": edge["target"][:8]}
                                    for edge in graph[-1]["edges"]]

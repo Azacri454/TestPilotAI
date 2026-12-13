@@ -26,7 +26,7 @@ Set `TESTPILOT_PORT`, `TESTPILOT_DEMO_PORT` or `TESTPILOT_DATA` before launch to
 
 ## Scope
 
-Passive website inspection supports exact-origin navigation, browser evidence and approved numeric invariants. On expressly authorized loopback apps, Safe Interactive Exploration follows semantic controls and Functional Testing adds native form, layout and optional workflow checks. Fixture workflows implement form interactions, concurrent users, network fault injection and test state reset. Pause and stop take effect between scenarios. Reports export HTML and JSON.
+Passive website inspection supports exact-origin navigation, browser evidence and approved numeric invariants. In Agent Workspace, enter a website URL, select Safe Interactive Exploration and confirm both permissions for the displayed origin. The agent follows declared links and explores browser-local menus, tabs, dialogs and SPA routes. External control activation runs in a disposable browser context with network access blocked. Controls that need an additional request to open a state may be skipped. Functional Testing remains limited to explicitly authorized isolated loopback apps and adds native form, layout and optional workflow checks. Fixture workflows implement form interactions, concurrent users, network fault injection and test state reset. Pause takes effect between scenarios. Stop and the mission deadline can cancel an active scenario. Reports export HTML and JSON.
 
 - [Architecture](ARCHITECTURE.md)
 - [User guide](docs/USER_GUIDE.md)

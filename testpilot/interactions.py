@@ -1,4 +1,4 @@
-"""Semantic state snapshots and bounded exploration of authorized local interfaces."""
+"""Semantic state snapshots and bounded exploration of authorized interfaces."""
 
 import asyncio
 import hashlib
@@ -7,11 +7,12 @@ import re
 
 from playwright.async_api import Error as BrowserError
 
-from .model import Scenario
-from .navigation import page_url, route_key
+from .browser import read_only_url
+from .model import Scenario, origin
+from .navigation import mutation_label, page_url, route_key
 
 NAME = r"\b(open|show|view|next|back|previous|details|preview|browse|toggle|close|menu|help|dismiss|continue|ouvrir|voir|fermer|suivant|précédent|retour|afficher|aide)\b"
-MUTATION = r"\b(delete|remove|reset|checkout|order|pay|purchase|submit|send|publish|save|sign|log|register|subscribe|confirm|archive|export|download|upload|uninstall|purge|erase|cancel order|supprimer|payer|acheter|envoyer|enregistrer|confirmer|connexion|déconnecter)\b"
+EXTERNAL_NAME = r"\b(open|show|view|details|preview|browse|toggle|close|menu|help|dismiss|ouvrir|voir|fermer|afficher|aide)\b"
 STATE_LIMIT = 80
 DEPTH_LIMIT = 5
 
@@ -39,6 +40,8 @@ SNAPSHOT = """() => {
             const field = el.matches('input,textarea,select');
             return [{role, name:name(el), disabled:el.matches(':disabled,[aria-disabled="true"]'),
                 link:el.matches('a[href]'), submit:el.matches('button,input') && el.form && ['submit','reset','image'].includes(el.type),
+                form:!!el.form || !!el.closest('form'), editable:el.isContentEditable,
+                outOfScope:el.matches('a[href]') && el.origin !== location.origin,
                 type:field ? el.type : '', field:field && !el.readOnly, required:field && el.required,
                 expanded:on(el,'aria-expanded'), selected:on(el,'aria-selected'), popup:on(el,'aria-haspopup'),
                 target:on(el,'aria-controls'), targetVisible:!!controlled(el) && !!visible(controlled(el)), nav:!!el.closest('nav,[role=navigation],[role=menu],[role=tablist]'),
@@ -61,6 +64,7 @@ CONTROL_STATE = """element => ({
     targetVisible:Boolean(document.getElementById((element.getAttribute('aria-controls') || '').split(/\\s+/)[0])
         ?.getClientRects().length),
     disabled:element.matches(':disabled,[aria-disabled="true"]'),
+    externalUnsafe:!!element.form || !!element.closest('form') || element.isContentEditable,
     unsafe:element.matches('input,select,textarea,a[href]') ||
         Boolean(element.form && ['submit','reset','image'].includes(element.type))
 })"""
@@ -78,7 +82,19 @@ async def snapshot(browser, page):
             "landmarks": data["landmarks"], "dialogs": data["dialogs"]}
 
 
-def semantic_action(control, mode):
+def external_skip_reason(control):
+    if control["outOfScope"]:
+        return "The link leaves the approved origin."
+    if control["form"] or control["submit"]:
+        return "Form-associated controls are excluded from external interaction."
+    if control["editable"] or control["field"] or control["type"]:
+        return "Data entry and selection are excluded from external interaction."
+    if mutation_label(control["name"]):
+        return "The control may change data or session state."
+    return "The control does not clearly indicate a read-only navigation or display action."
+
+
+def semantic_action(control, mode, restricted=False):
     name, role = control["name"], control["role"]
     action = {"name": name, "role": role}
     if mode == "passive" or not name or control["disabled"]:
@@ -86,7 +102,8 @@ def semantic_action(control, mode):
     if control["field"] and mode == "functional" and control["type"] in {"text", "search", "email", "url", "tel", "textarea"}:
         if control["required"] or control["type"] in {"email", "url"}:
             return {**action, "kind": "form", "type": control["type"], "required": control["required"]}
-    if control["field"] or control["link"] or control["submit"] or re.search(MUTATION, name, re.I):
+    if (control["field"] or control["link"] or control["submit"] or mutation_label(name)
+            or restricted and (control["form"] or control["editable"] or control["type"])):
         return None
     expected = ("expanded" if control["expanded"] in {"true", "false"} else
                 "selected" if role == "tab" and control["selected"] == "false" else
@@ -94,24 +111,24 @@ def semantic_action(control, mode):
                 "targetVisible" if control["target"] and not control["targetVisible"] else "")
     if (expected or role == "tab" or control["popup"] in {"menu", "listbox", "true"} or
             role in {"menuitem", "link"} and control["nav"] or
-            role == "button" and (control["nav"] or re.search(NAME, name, re.I))):
+            role == "button" and (control["nav"] or re.search(EXTERNAL_NAME if restricted else NAME, name, re.I))):
         if role == "tab" and control["selected"] == "true":
             return None
         return {**action, "kind": "click", "expected": expected}
     return None
 
 
-def available_actions(control, mode):
-    single = semantic_action(control, mode)
+def available_actions(control, mode, restricted=False):
+    single = semantic_action(control, mode, restricted)
     if single:
         return [single]
-    if (mode == "passive" or control["disabled"] or not control["name"] or control["type"] != "select-one"
-            or not (control["nav"] or control["target"]) or re.search(MUTATION, control["name"], re.I)):
+    if (restricted or mode == "passive" or control["disabled"] or not control["name"] or control["type"] != "select-one"
+            or not (control["nav"] or control["target"]) or mutation_label(control["name"])):
         return []
     options = control["options"]
     return [{"kind": "select", "role": "combobox", "name": control["name"], "choice": label, "expected": ""}
             for index, label in options
-            if index != control["selection"] and label and not re.search(MUTATION, label, re.I)
+            if index != control["selection"] and label and not mutation_label(label)
             and sum(text == label for _, text in options) == 1][:4]
 
 
@@ -143,26 +160,42 @@ async def observed_change(browser, page, action, before, after, baseline):
 
 async def click(browser, page, action, before):
     if not browser.accepts(page.url):
-        return None, "Navigation left the approved origin."
+        return None, "Navigation left the approved origin.", "skipped"
     locator = target_locator(page, action)
-    if await browser.bound(locator.count()) != 1:
-        return None, "The named control is absent or ambiguous."
+    count = await browser.bound(locator.count())
+    if count > 1:
+        return None, "Multiple controls have the same accessible name.", "skipped"
+    if not count:
+        return None, "The named control is unavailable.", "inaccessible"
     baseline = await browser.bound(locator.evaluate(CONTROL_STATE))
     if baseline["disabled"]:
-        return None, "The control is disabled."
+        return None, "The control is disabled.", "inaccessible"
+    restricted = browser.config.restricted_interaction
+    if restricted and (baseline["externalUnsafe"] or action["kind"] != "click"):
+        return None, "The control is associated with a form or data entry.", "skipped"
+    interaction = await browser.arm_interaction(page) if restricted else None
+    if interaction:
+        interaction.blocked = ""
     if action["kind"] == "select":
         if not await browser.bound(locator.evaluate("(el) => el.matches('select:not([multiple])')")):
-            return None, "The named control is not a native dropdown."
+            return None, "The named control is not a native dropdown.", "inaccessible"
         await browser.action(page, f"Choose {action['choice']} in {action['name']}",
                              lambda: locator.select_option(label=action["choice"]))
     else:
         if baseline["unsafe"]:
-            return None, "The control cannot be activated safely."
-        await browser.action(page, "Activate " + action["name"], locator.click)
+            return None, "The control cannot be activated safely.", "skipped"
+        try:
+            await browser.action(page, "Activate " + action["name"], lambda: locator.click(no_wait_after=restricted))
+        except (BrowserError, TimeoutError):
+            if interaction and interaction.blocked:
+                return None, interaction.blocked, "skipped"
+            raise
     deadline = asyncio.get_running_loop().time() + browser.render_ms / 1000
     while True:
-        if not browser.accepts(page.url):
-            return None, "Navigation left the approved origin."
+        if interaction and interaction.blocked:
+            return None, interaction.blocked, "skipped"
+        if not browser.accepts(page.url) or (restricted and not read_only_url(page.url)):
+            return None, "The control attempted to leave the approved read-only routes.", "skipped"
         try:
             after = await snapshot(browser, page)
         except BrowserError:
@@ -170,10 +203,11 @@ async def click(browser, page, action, before):
                 raise
             await asyncio.sleep(0.07)
             continue
-        if await observed_change(browser, page, action, before, after, baseline):
-            return after, baseline
-        if asyncio.get_running_loop().time() >= deadline:
-            return after, baseline
+        changed = await observed_change(browser, page, action, before, after, baseline)
+        if interaction and interaction.blocked:
+            return None, interaction.blocked, "skipped"
+        if changed or asyncio.get_running_loop().time() >= deadline:
+            return after, baseline, None
         await asyncio.sleep(0.07)
 
 
@@ -208,8 +242,12 @@ async def check_form(browser, page, case):
 
 
 async def evaluate_interaction(browser, page, case):
-    if browser.config.testing_mode == "passive" or not browser.config.authorized or browser.fixture:
-        return {"passed": None, "actual": "Stateful actions require approved local interaction."}
+    config = browser.config
+    if (config.testing_mode == "passive" or not config.authorized or not config.allowed_origin
+            or origin(config.allowed_origin) != browser.site or browser.fixture):
+        return {"passed": None, "actual": "Stateful actions require authorization for this exact origin."}
+    if config.testing_mode == "functional" and not config.isolated:
+        return {"passed": None, "actual": "Functional Testing requires an isolated loopback application."}
     response = await browser.goto(page, case.url)
     if not response or not response.ok:
         return {"passed": None, "actual": "The starting page could not be restored."}
@@ -218,9 +256,10 @@ async def evaluate_interaction(browser, page, case):
     for step in case.data["trail"]:
         if before["id"] != step["source"]:
             return {"passed": None, "actual": "The recorded path could not be restored."}
-        current, _ = await click(browser, page, step["action"], before)
+        current, detail, status = await click(browser, page, step["action"], before)
         if not current:
-            return {"passed": None, "actual": "A preceding control could not be replayed."}
+            return {"passed": None, "actual": f"A preceding control could not be replayed. {detail}",
+                    "interaction_status": status}
         before = current
     if before["id"] != case.data["state"]:
         return {"passed": None, "actual": "The source state changed before the action."}
@@ -242,11 +281,11 @@ async def evaluate_interaction(browser, page, case):
                                   "Primary content fits the viewport without document-level horizontal overflow."))
         return {"passed": not issues, "actual": "Measured mobile document width", "findings": issues}
     action = case.data["action"]
-    if not any(action in available_actions(control, browser.config.testing_mode) for control in before["controls"]):
+    if not any(action in available_actions(control, config.testing_mode, config.restricted_interaction) for control in before["controls"]):
         return {"passed": None, "actual": "The recorded action is no longer eligible."}
-    after, baseline = await click(browser, page, action, before)
+    after, baseline, status = await click(browser, page, action, before)
     if after is None:
-        return {"passed": None, "actual": baseline}
+        return {"passed": None, "actual": baseline, "interaction_status": status}
     browser.client_route(before["url"], after["url"])
     issues = []
     expected = action["expected"]
@@ -255,14 +294,16 @@ async def evaluate_interaction(browser, page, case):
         issues.append(finding(case, "interaction", "Control did not produce its announced state",
                               f"The observable {expected} state did not change.", f"The control changes its {expected} state."))
     return {"passed": False if issues else True if success else None, "findings": issues, "state": after,
+            "interaction_status": "tested",
             "actual": "Reached a different application state" if after["id"] != before["id"] else "No observable state change"}
 
 
 class StateCoverage:
     """Track the observed state graph and offer typed scenarios within the existing queue."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, restricted=False):
         self.mode = mode
+        self.restricted = restricted
         self.states = {}
         self.transitions = {}
         self.functional_keys = set()
@@ -270,14 +311,15 @@ class StateCoverage:
     def observe(self, case, result, planner):
         source = self.states.get(case.data.get("state"))
         if source is not None:
-            source["checks"][case.key]["status"] = "inaccessible" if result.get("passed") is None else "tested"
+            source["checks"][case.key]["status"] = result.get(
+                "interaction_status", "inaccessible" if result.get("passed") is None else "tested")
             source["checks"][case.key]["outcome"] = result.get("actual", "")
             source["errors"].extend(issue["signature"] for issue in result.get("findings", []))
         surface = result.get("state")
         if not surface:
             return
         identifier = surface["id"]
-        if source is not None and case.kind == "interaction":
+        if source is not None and case.kind == "interaction" and identifier != case.data["state"]:
             self.transitions[case.key] = {"source": case.data["state"], "target": identifier, "action": case.title}
         if identifier in self.states or len(self.states) >= STATE_LIMIT:
             return
@@ -288,15 +330,18 @@ class StateCoverage:
         self.states[identifier] = {**surface, "checks": checks,
                                    "errors": [issue["signature"] for issue in result.get("findings", [])]}
         for index, control in enumerate(surface["controls"]):
-            actions = available_actions(control, self.mode)
+            actions = available_actions(control, self.mode, self.restricted)
             name = control["name"] or control["role"]
-            if not actions and not control["link"]:
+            excluded_link = self.restricted and control["link"] and (
+                control["outOfScope"] or control["form"] or control["editable"] or control["disabled"] or mutation_label(name))
+            if not actions and (not control["link"] or excluded_link):
                 eligible_when_functional = semantic_action(control, "functional")
                 skipped_kind = "form_check" if eligible_when_functional and eligible_when_functional["kind"] == "form" else "interaction"
                 checks[f"state:{identifier}:{index}"] = {
                     "name": name, "kind": skipped_kind,
                     "status": "inaccessible" if control["disabled"] else "skipped",
-                    "outcome": "Disabled when observed." if control["disabled"] else "No eligible action in this mode.",
+                    "outcome": ("Disabled when observed." if control["disabled"] else
+                                external_skip_reason(control) if self.restricted else "No eligible action in this mode."),
                 }
             for option, action in enumerate(actions):
                 key = f"state:{identifier}:{index}:{option}"

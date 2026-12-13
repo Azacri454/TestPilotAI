@@ -62,7 +62,7 @@ class Engine:
         self.graph = nx.DiGraph()
         self.graph.add_node(page_url(config.url), visited=False)
         self.results = []
-        self.surfaces = StateCoverage("passive" if self.fixture else config.testing_mode)
+        self.surfaces = StateCoverage("passive" if self.fixture else config.testing_mode, config.restricted_interaction)
         self.approved_checks = {case.key: {"name": case.title, "status": "untested"}
                                 for case in self.planner.pending.values() if case.kind in {"rule", "workflow"}}
         self.bugs = {}

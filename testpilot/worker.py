@@ -15,7 +15,8 @@ from .model import Config
 from .report import write_reports
 from .store import Store
 
-BROWSER_ARGS = ["--disable-background-networking", "--disable-sync", "--disable-features=DnsOverHttps"]
+BROWSER_ARGS = ["--disable-background-networking", "--disable-sync", "--disable-features=DnsOverHttps",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
 
 
 async def benchmark(chromium, config, store, run, directory, seeds, deadline=None):

@@ -127,17 +127,29 @@ class Config(BaseModel):
     def strip_input(cls, value):
         return value.strip() if isinstance(value, str) else value
 
+    @property
+    def isolated(self):
+        return origin(self.url)[1] in {"127.0.0.1", "::1"}
+
+    @property
+    def restricted_interaction(self):
+        return self.testing_mode == "interactive" and not self.isolated
+
     @model_validator(mode="after")
     def valid_scope(self):
         site = origin(self.url)
+        if self.testing_mode == "interactive" and self.authorized and not self.allowed_origin:
+            self.allowed_origin = origin_url(self.url)
         if self.authorized or self.allowed_origin or site[1] not in LOOPBACK:
             if not self.authorized or not self.allowed_origin or origin(self.allowed_origin) != site:
                 raise ValueError("Confirm permission for the exact website origin before starting.")
         if self.testing_mode not in TESTING_MODES:
             raise ValueError("Choose a supported testing mode.")
-        if self.testing_mode != "passive" and (not self.authorized or site[1] not in {"127.0.0.1", "::1"}):
-            raise ValueError("Interactive testing requires a separately approved isolated loopback application.")
-        if self.functional and (not self.authorized or site[1] not in {"127.0.0.1", "::1"} or not self.workflows):
+        if self.testing_mode == "interactive" and not self.authorized:
+            raise ValueError("Authorize read-only interactions for this origin before starting.")
+        if self.testing_mode == "functional" and (not self.authorized or not self.isolated):
+            raise ValueError("Functional Testing requires an explicitly approved isolated loopback application.")
+        if self.functional and (not self.authorized or not self.isolated or not self.workflows):
             raise ValueError("Functional checks require an approved loopback origin and at least one workflow.")
         if any(not path.startswith("/") or path.startswith("//") or any(char in path for char in "?#\\")
                for path in self.expected_paths):
