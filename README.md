@@ -36,3 +36,6 @@ Passive website inspection supports exact-origin navigation, browser evidence an
 - [Three-minute video script](docs/DEMO_SCRIPT.md)
 - [Devpost description](docs/DEVPOST.md)
 - [Progress and verification](PROGRESS.md)
+
+Project status: In active development for GenHacks 2026.
+
