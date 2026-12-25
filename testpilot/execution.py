@@ -25,22 +25,31 @@ class Executor:
         browser = self.browser
         label = label or scenario.key.replace(":", "-")
         started = monotonic()
+        logs = []
         try:
             async with browser.session(label, capture=capture) as page:
-                logs = []
                 page.on("pageerror", lambda error: logs.append("Unhandled page error")
                         if len(logs) < 30 else None)
                 page.on("console", lambda message: logs.append("Browser console error")
                         if message.type == "error" and len(logs) < 30 else None)
-                page.on("requestfailed", lambda request: logs.append(
-                    ("Request failed: " if browser.accepts(request.url) else "Outside approved origin: ") +
-                    urlsplit(request.url).path)
-                        if len(logs) < 30 else None)
+
+                def failed_request(request):
+                    if len(logs) >= 30:
+                        return
+                    path = urlsplit(request.url).path
+                    if browser.accepts(request.url):
+                        logs.append(f"Request failed: {path} ({request.failure})")
+                    else:
+                        logs.append("Outside approved origin: " + path)
+
+                page.on("requestfailed", failed_request)
                 page.on("response", lambda response: logs.append(
                     f"HTTP {response.status}: {urlsplit(response.url).path}")
-                    if response.status >= 400 and len(logs) < 30 else None)
+                    if response.status >= 300 and len(logs) < 30 else None)
                 audit = PageAudit(browser, page) if scenario.kind in {"visit", "interaction"} and not browser.fixture else None
                 result = await self.execute(page, scenario, scenario.steps if steps is None else steps, audit)
+                if audit and audit.checks:
+                    result["document_checks"] = audit.checks
                 if capture:
                     try:
                         result["screenshot"] = await browser.screenshot(page, label)
@@ -50,7 +59,7 @@ class Executor:
         except (TimeoutError, BrowserError, ValueError, ExceptionGroup) as error:
             detail = str(error).splitlines()
             result = {"passed": None, "actual": detail[0][:240] if detail else "Browser operation timed out",
-                      "expected": "Obtain a complete observation", "logs": []}
+                      "expected": "Obtain a complete observation", "logs": logs[:30]}
         result["duration"] = round(monotonic() - started, 3)
         return result
 
@@ -58,15 +67,37 @@ class Executor:
         browser = self.browser
         if scenario.kind in {"interaction", "form_check", "layout_check"}:
             result = await evaluate_interaction(browser, page, scenario)
+            guard = browser.interaction_guards.get(page)
+            if guard and guard.blocked:
+                # Retain measurements as evidence, but do not promote a failed
+                # network-dependent interaction to a confirmed defect.
+                result = {key: result[key] for key in ("validation", "viewport", "expected") if key in result}
+                result.setdefault("expected", {
+                    "form_check": "Browser rejects invalid input without submission.",
+                    "layout_check": "Document width within 12 px of the viewport.",
+                    "interaction": "Observe the control response without a network request.",
+                }[scenario.kind])
+                detail = guard.blocked
+                if guard.blocked_request:
+                    result["blocked_request"] = guard.blocked_request
+                    detail += f" Request type: {guard.blocked_request}."
+                result.update(passed=None, actual=detail, interaction_status="skipped")
+            if guard and guard.blocked_assets:
+                result["blocked_assets"] = dict(guard.blocked_assets)
             if result.get("state") and audit:
                 result["links"], _ = await browser.inspect(page)
-                errors = await audit.inspect(page)
+                # Resource errors induced by offline staging checks are not defects.
+                errors = [] if guard and guard.armed else await audit.inspect(page)
                 if errors:
                     result["passed"] = False
                     result["findings"].extend(errors)
             return result
         if scenario.kind == "workflow":
             return await self.workflow(page, scenario)
+        if scenario.kind == "multi" and not browser.fixture:
+            return await self.concurrent_read(page, scenario)
+        if scenario.kind == "chaos" and not browser.fixture:
+            return await self.local_recovery(page, scenario)
         if scenario.kind == "multi":
             return await self.multi_user(page, scenario)
         if scenario.kind == "chaos":
@@ -77,20 +108,46 @@ class Executor:
             if urlsplit(page.url).path != Rule.model_validate(scenario.data).path:
                 return {"passed": None, "actual": "Sequence did not reach the observation page"}
         else:
-            response = await browser.goto(page, scenario.url)
+            inspect_document = scenario.kind == "visit" and not browser.fixture
+            response = await browser.goto(page, scenario.url, commit_only=inspect_document)
             if response is None:
                 return {"passed": None, "actual": "No HTTP response"}
             if scenario.kind == "visit":
                 status = response.status
-                success = 200 <= status < 300
+                # HTTP responses omit fragments used as client-side routes.
+                document_url = (scenario.url if scenario.url.split("#", 1)[0] == response.url
+                                else response.url)
+                success = 200 <= status < 300 and status not in {204, 205}
                 path = route_key(scenario.url)
                 findings = []
                 restricted = status in {401, 403, 407, 429} or access_limited(response.headers)
+                incomplete = False
+                render = None
+                if inspect_document and success and not restricted:
+                    # Network commit and DOM readiness are separate operations.
+                    # Keep an observable partial document without judging pending
+                    # assets or executing controls from an unstable interface.
+                    try:
+                        await browser.bound(page.wait_for_load_state("domcontentloaded"))
+                    except (TimeoutError, BrowserTimeout):
+                        incomplete = True
+                        if not browser.accepts(page.url) or not await browser.bound(
+                                page.locator("body").is_visible()):
+                            raise ValueError("DOM timeout before a visible document was available")
                 if success and not restricted:
-                    await browser.wait_for_render(page)
-                    browser.client_route(scenario.url, page.url)
-                    if audit:
+                    if not incomplete:
+                        render = await browser.wait_for_render(page)
+                    browser.client_route(document_url, page.url)
+                    if render and render["mainBusy"]:
+                        incomplete = True
+                        browser.emit("message", role="Explorer", text="Main content was still marked busy at the render limit. "
+                                     "Only navigation links were collected.")
+                    if audit and not incomplete:
                         findings = await audit.inspect(page)
+                    if render and not render["content"] and not incomplete:
+                        incomplete = True
+                        browser.emit("message", role="Explorer", text="HTTP response received but no visible content "
+                                     "appeared within the render limit. No interaction could be verified.")
                 if (audit and not restricted and defect_status(status) and path not in browser.config.expected_paths
                         and response.headers.get("x-testpilot-expected", "").lower() != "true"):
                     category = "link" if scenario.key.startswith("visit:") and status in {404, 410} else "http"
@@ -100,17 +157,36 @@ class Executor:
                         "actual": f"HTTP {status}", "expected": "Successful navigation",
                         "signature": f"{path}|{category}|{status}",
                     })
-                verdict = True if success and not restricted else None
+                verdict = True if success and not restricted and not incomplete else None
                 if findings or not audit and defect_status(status) and not restricted:
                     verdict = False
                 links, controls = await browser.inspect(page) if success and not restricted else ([], [])
-                surface = await snapshot(browser, page) if success and not restricted and not browser.fixture else None
+                surface = None
+                if success and not restricted and inspect_document and not incomplete:
+                    surface = await snapshot(browser, page)
                 note = (" · access restricted" if restricted else
                         " · redirect not followed" if 300 <= status < 400 else
                         " · expected outcome" if defect_status(status) and verdict is None else "")
-                return {"passed": verdict, "actual": f"HTTP {status}{note}", "expected": "Successful navigation",
+                if incomplete:
+                    note = " - DOM readiness timeout, partial document inspected"
+                    if render and render["mainBusy"]:
+                        note = " - main content still loading at the render limit"
+                    elif render:
+                        note = " - no visible content within the render limit"
+                if render:
+                    excluded = dict(browser.excluded_assets.get(page, {}))
+                    if excluded:
+                        render["excluded_by_origin"] = excluded
+                        if not links and not controls:
+                            counts = ", ".join(f"{kind}: {n}" for kind, n in sorted(excluded.items()))
+                            note += f" - external resources outside the approved origin were blocked ({counts})"
+                if findings:
+                    note += " / " + "; ".join(dict.fromkeys(item["title"] for item in findings))[:320]
+                return {"passed": verdict, "actual": f"HTTP {status}{note}", "partial_document": incomplete,
+                        "expected": "Successful navigation and consistent document" if findings else "Successful navigation",
                         "signature": f"navigation:{path}:{status}" if not audit else None,
-                        "findings": findings, "links": links, "controls": controls, "status_code": status, "state": surface,
+                        "findings": findings, "links": links, "controls": controls, "status_code": status,
+                        "document_url": document_url, "restricted": restricted, "state": surface, "render": render,
                         "page_title": (await browser.bound(page.title()))[:120] if success else ""}
         return await browser.observe(page, Rule.model_validate(scenario.data))
 
@@ -168,6 +244,70 @@ class Executor:
         browser.client_route(scenario.url, page.url)
         return {"passed": matched, "actual": "Expected text appeared" if matched else "Expected text was absent",
                 "expected": contract.expected_text, "signature": scenario.key + ":outcome"}
+
+    async def concurrent_read(self, page, scenario):
+        from contextlib import AsyncExitStack
+        browser = self.browser
+        async with AsyncExitStack() as stack:
+            pages = [page]
+            for index in range(2, browser.config.users + 1):
+                pages.append(await stack.enter_async_context(browser.session(f"reader-{index}", capture=False)))
+
+            async def read(index, tab):
+                browser.emit("participant", user=index, status="ready")
+                response = await browser.goto(tab, scenario.url)
+                code = response.status if response else None
+                browser.emit("participant", user=index, status=f"HTTP {code}")
+                return code if response and not access_limited(response.headers) else None
+
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(read(i, tab)) for i, tab in enumerate(pages, 1)]
+            codes = [task.result() for task in tasks]
+        return self.availability(codes, "Independent sessions", "concurrent-read")
+
+    @staticmethod
+    def availability(codes, label, key):
+        ok = all(code and 200 <= code < 300 and code not in (204, 205) for code in codes)
+        failed = any(code and 500 <= code < 600 for code in codes)
+        return {"passed": True if ok else False if failed else None, "actual": f"{label} HTTP {codes}",
+                "expected": "Successful document responses in every session",
+                "signature": f"{key}:{sorted(c for c in codes if c)}" if failed else None}
+
+    async def local_recovery(self, page, scenario):
+        browser = self.browser
+        fault = scenario.key
+        baseline = await browser.goto(page, scenario.url)
+        if not baseline or not baseline.ok or access_limited(baseline.headers):
+            return {"passed": None, "actual": "No healthy baseline for fault injection."}
+        # Chromium commits an internal error document after an aborted navigation.
+        committed = asyncio.Event()
+        def navigation(frame):
+            if frame == page.main_frame:
+                committed.set()
+
+        page.on("framenavigated", navigation)
+        browser.document_faults[page] = fault
+        started = monotonic()
+        try:
+            response = await browser.goto(page, scenario.url)
+            observed = bool(response and ((fault == "api_error" and response.status == 503)
+                            or (fault == "slow" and monotonic() - started >= 0.5)))
+        except (BrowserError, ValueError) as error:
+            expected = {"offline": "ERR_INTERNET_DISCONNECTED", "timeout": "ERR_TIMED_OUT"}
+            observed = fault in expected and expected[fault] in str(error)
+            if observed:
+                await asyncio.wait_for(committed.wait(), timeout=browser.config.timeout_ms / 1000)
+        finally:
+            page.remove_listener("framenavigated", navigation)
+            missed = browser.document_faults.pop(page, None)
+        if missed or not observed:
+            return {"passed": None, "actual": "Could not verify the browser-local disturbance."}
+        restored = await browser.goto(page, scenario.url)
+        code = restored.status if restored and not access_limited(restored.headers) else None
+        result = self.availability([code], f"Reload after {fault}", "reload-" + fault)
+        stage = {True: "recovered", False: "failed", None: "inconclusive"}[result["passed"]]
+        browser.emit("fault", name=fault, stage=stage, actual=result["actual"])
+        return result
 
     async def multi_user(self, page, scenario):
         browser = self.browser

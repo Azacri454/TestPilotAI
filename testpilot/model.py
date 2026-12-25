@@ -1,6 +1,7 @@
 """Configuration and business contracts shared by the UI and worker."""
 
 import operator
+import os
 import re
 from dataclasses import dataclass, field
 from ipaddress import ip_address
@@ -8,7 +9,7 @@ from urllib.parse import urlsplit
 from typing import Literal
 
 import idna
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 OPERATORS = {"eq": operator.eq, "le": operator.le, "ge": operator.ge, "lt": operator.lt}
 FAULTS = ("offline", "slow", "api_error", "timeout", "session_expiry")
@@ -59,12 +60,53 @@ def origin(url: str) -> tuple[str, str, int]:
     return parsed.scheme, host, port or (443 if parsed.scheme == "https" else 80)
 
 
+def website_url(value: str) -> str:
+    """Normalize a pasted address once, without sending a discovery request."""
+    value = value.strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    elif not value.lower().startswith(("https://", "http://")):
+        if not value or value[0] in "/?#" or "://" in value.split("?", 1)[0]:
+            raise ValueError("Enter a website domain or HTTP(S) URL.")
+        value = "https://" + value
+        _, host, _ = origin(value)
+        if "." not in host and ":" not in host and host != "localhost":
+            raise ValueError("Enter a complete domain, or use an explicit URL for a local host.")
+    canonical = origin_url(value)
+    parts = urlsplit(value)
+    return canonical + (parts.path or "/") + ("?" + parts.query if parts.query else "") + (
+        "#" + parts.fragment if parts.fragment else "")
+
+
 def origin_url(url: str) -> str:
     scheme, host, port = origin(url)
     address = f"[{host}]" if ":" in host else host
     if port != (443 if scheme == "https" else 80):
         address = f"{address}:{port}"
     return f"{scheme}://{address}"
+
+
+def staging_origin(value):
+    entry = value.strip()
+    canonical = origin_url(entry)
+    if entry not in {canonical, canonical + "/"} or origin(entry)[1] in LOOPBACK:
+        raise ValueError("Enter one external origin with a lowercase scheme and host, "
+                         "an optional non-default port, and no path, credentials, query or wildcard.")
+    return canonical
+
+
+def staging_origins():
+    """Deployment policy, never supplied by a page, planner or mission payload."""
+    sites = set()
+    for entry in os.getenv("TESTPILOT_STAGING_ORIGINS", "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            sites.add(staging_origin(entry))
+        except ValueError:
+            continue
+    return frozenset(sites)
 
 
 class Rule(BaseModel):
@@ -105,10 +147,13 @@ class Config(BaseModel):
     requirements: str = Field(default="", max_length=4000)
     authorized: bool = False
     allowed_origin: str = ""
+    staging_approval: str = ""
+    concurrent_approval: str = ""
+    staging_revision: str = ""
     max_tests: int = Field(default=14, ge=1, le=120)
     max_requests: int = Field(default=500, ge=10, le=2000)
     requests_per_second: int = Field(default=18, ge=2, le=30)
-    timeout_ms: int = Field(default=5000, ge=1000, le=15000)
+    timeout_ms: int = Field(default=12000, ge=1000, le=15000)
     max_duration_s: int = Field(default=120, ge=1, le=1800)
     scan_mode: str = "smart"
     weights: tuple[float, float, float, float] = (0.4, 0.3, 0.2, 0.1)
@@ -133,10 +178,29 @@ class Config(BaseModel):
 
     @property
     def restricted_interaction(self):
-        return self.testing_mode == "interactive" and not self.isolated
+        return self.testing_mode in {"interactive", "functional"} and not self.isolated
+
+    @property
+    def staging(self):
+        return (self.testing_mode == "functional" or bool(self.concurrent_approval)) and not self.isolated
+
+    def require_staging_approval(self, grants=None):
+        target = origin_url(self.url)
+        revision = (grants.get(target) if grants is not None else
+                    "environment" if target in staging_origins() else None)
+        if self.concurrent_approval and (self.concurrent_approval != target or not revision
+                                         or not revision.startswith("multi:")):
+            raise ValueError("Multi-User requires administrator approval for concurrent reads on this staging origin.")
+        if (not self.authorized or self.allowed_origin != target
+                or self.staging_approval != (target if self.testing_mode == "functional" else "")
+                or not revision or (self.staging_revision or "environment") != revision):
+            raise ValueError("External Functional Testing requires an allowlisted staging origin and explicit "
+                             "approval for that origin. Otherwise use an approved isolated loopback application.")
+        if self.workflows or self.functional:
+            raise ValueError("Custom workflows remain restricted to isolated loopback applications.")
 
     @model_validator(mode="after")
-    def valid_scope(self):
+    def valid_scope(self, info: ValidationInfo):
         site = origin(self.url)
         if self.testing_mode == "interactive" and self.authorized and not self.allowed_origin:
             self.allowed_origin = origin_url(self.url)
@@ -147,7 +211,11 @@ class Config(BaseModel):
             raise ValueError("Choose a supported testing mode.")
         if self.testing_mode == "interactive" and not self.authorized:
             raise ValueError("Authorize read-only interactions for this origin before starting.")
-        if self.testing_mode == "functional" and (not self.authorized or not self.isolated):
+        if self.staging:
+            self.require_staging_approval((info.context or {}).get("staging_grants"))
+        elif self.staging_approval or self.staging_revision or self.concurrent_approval:
+            raise ValueError("Staging approval is only valid for external Functional Testing.")
+        if self.testing_mode == "functional" and not self.authorized:
             raise ValueError("Functional Testing requires an explicitly approved isolated loopback application.")
         if self.functional and (not self.authorized or not self.isolated or not self.workflows):
             raise ValueError("Functional checks require an approved loopback origin and at least one workflow.")
