@@ -15,7 +15,7 @@ from .browser import Browser
 from .execution import Executor, minimize
 from .interactions import StateCoverage
 from .model import SCAN_MODES, Scenario
-from .navigation import page_url
+from .navigation import page_url, route_key
 from .planner import Planner
 
 
@@ -35,8 +35,10 @@ GUIDANCE = {
 }
 
 
-async def watch_mission(directory, deadline):
+async def watch_mission(directory, deadline, approved=None):
     while not (directory / "stop").exists():
+        if approved is not None and not approved():
+            return "approval_revoked"
         remaining = deadline - monotonic()
         if remaining <= 0:
             return "mission_timeout"
@@ -46,7 +48,7 @@ async def watch_mission(directory, deadline):
 
 class Engine:
     def __init__(self, chromium, config, store, run, directory, fixture_state=None,
-                 strategy="adaptive", seed=1, benchmark=False, deadline=None):
+                 strategy="adaptive", seed=1, benchmark=False, deadline=None, lab=None):
         self.store = store
         self.run = run
         self.config = config
@@ -56,8 +58,9 @@ class Engine:
         namespace = "demo" if self.fixture else str(urlsplit(config.url).netloc)
         self.memory_key = "history:" + namespace
         history = {} if benchmark else store.setting(self.memory_key, {})
-        self.planner = Planner(config, self.fixture, strategy, seed, history)
-        self.browser = Browser(chromium, config, directory, self.emit, fixture=self.fixture)
+        self.planner = Planner(config, self.fixture, strategy, seed, history, lab=lab)
+        self.browser = Browser(chromium, config, directory, self.emit, fixture=self.fixture,
+                               staging_policy=store.staging_grants if config.staging else None)
         self.executor = Executor(self.browser, fixture_state)
         self.graph = nx.DiGraph()
         self.graph.add_node(page_url(config.url), visited=False)
@@ -68,6 +71,7 @@ class Engine:
         self.bugs = {}
         self.verification = []
         self.last_model_count = -100
+        self.ai = dict(accepted=0, fallbacks=0, selected=0, hypotheses=0, suggested_rules=0)
         self.started = 0.0
         self.deadline = deadline
         self.finish_reason = ""
@@ -82,6 +86,8 @@ class Engine:
             await asyncio.sleep(0.2)
         if (self.directory / "stop").exists():
             self.finish_reason = "stopped"
+        elif self.finish_reason in {"entry_failed", "entry_restricted"}:
+            return {"selected": []}
         elif self.browser.requests >= self.config.max_requests:
             self.finish_reason = "request_budget"
         elif not self.planner.pending:
@@ -103,6 +109,12 @@ class Engine:
                            for case in candidates[:14]}
                 self.emit("message", role="Planner", text="Local Ollama is evaluating the observed evidence.")
                 suggestions = await self.planner.ollama_async(options, self.results[-3:])
+                self.ai["accepted"] += 1
+                self.ai["suggested_rules"] += len(suggestions)
+                note = self.planner.grounded_hypothesis(self.results[-3:])
+                if note:
+                    self.ai["hypotheses"] += 1
+                    self.emit("hypothesis", model=self.config.model, verified=False, **note)
                 recommendation = self.planner.recommendation
                 text = ("Ollama proposed " + recommendation["scenario"] + ". " + recommendation["reason"]
                         if recommendation else "Ollama ranked available scenarios using current observations.")
@@ -110,6 +122,7 @@ class Engine:
                 for rule in suggestions:
                     self.emit("suggestion", **rule)
             except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError) as error:
+                self.ai["fallbacks"] += 1
                 self.planner.mode = "Deterministic"
                 self.planner.priorities.clear()
                 self.planner.recommendation = {}
@@ -126,6 +139,8 @@ class Engine:
         return {"selected": batch}
 
     def record_decision(self, scenario):
+        if scenario.key == self.planner.recommendation.get("scenario"):
+            self.ai["selected"] += 1
         score, components = self.planner.scores(scenario)
         self.emit("decision", key=scenario.key, scenario=scenario.title, agent={"visit": "Explorer",
                   "multi": "Multi-User", "chaos": "Chaos", "rule": "Invariant",
@@ -151,18 +166,32 @@ class Engine:
                 self.observe(case, result)
                 finished.append((index, case, result))
         for index, case, result in finished:
+            if monotonic() >= self.deadline or (self.directory / "stop").exists():
+                break
             await self.verify(case, result, index)
         return {"count": state["count"] + len(finished)}
 
     def observe(self, case, result):
+        if (case.key == "entry" and not result.get("partial_document")
+                and (not result.get("status_code") or not self.fixture and not result.get("state"))):
+            self.finish_reason = "entry_restricted" if result.get("restricted") else "entry_failed"
+            self.emit("message", role="Explorer", text="Entry unavailable: " + result["actual"])
         if case.kind == "visit" and result.get("status_code"):
-            source = page_url(case.url)
-            self.graph.add_node(source, visited=True, status=result.get("status_code"),
-                                controls=result.get("controls", []))
+            source = page_url(result.get("document_url") or case.url)
+            status = result["status_code"]
+            visited = not result.get("restricted") and status not in {204, 205}
+            self.graph.add_node(source, visited=visited, status=status, controls=result.get("controls", []))
         surface = result.get("state")
+        if surface and surface.get("modal") and case.kind == "visit":
+            self.emit("message", role="Explorer", text="A modal limits interaction to its visible controls. "
+                      "Consent and account decisions are left to the operator.")
         links = result.get("links", [])
+        if surface and case.kind == "visit" and page_url(case.url) != surface["url"]:
+            alias = "visit:" + route_key(surface["url"])
+            self.planner.completed.add(alias)
+            self.planner.pending.pop(alias, None)
         if links:
-            source = surface["url"] if surface else page_url(case.url)
+            source = surface["url"] if surface else page_url(result.get("document_url") or case.url)
             for link in links:
                 url = link["url"]
                 if url not in self.graph:
@@ -171,28 +200,38 @@ class Engine:
             self.planner.discover(links, result.get("findings", ()), source=source)
         if case.key in self.approved_checks:
             self.approved_checks[case.key]["status"] = "inaccessible" if result.get("passed") is None else "tested"
+        for url, status in self.browser.visits.items():
+            self.graph.add_node(url, visited=True, status=status)
+        for source, target in sorted(self.browser.transitions):
+            for url in (source, target):
+                if url not in self.graph:
+                    self.graph.add_node(url, visited=False)
+            self.graph.add_edge(source, target)
         if surface or case.kind in {"interaction", "form_check", "layout_check", "rule", "workflow"}:
             self.surfaces.observe(case, result, self.planner)
             self.emit("state_progress", navigation=self.navigation_coverage(),
                       approved_checks=list(self.approved_checks.values()), **self.surfaces.summary())
-        for url, status in self.browser.visits.items():
-            self.graph.add_node(url, visited=True, status=status)
-        self.graph.add_edges_from(sorted(self.browser.transitions))
         self.emit("graph", nodes=self.graph_as_rows(), edges=list(self.graph.edges))
         self.planner.observe(case, result)
+        if (result.get("interaction_status") == "skipped" and self.planner.pending
+                and self.planner.balance_checks):
+            self.emit("message", role="Planner",
+                      text=f"Skipped {case.title[:80]}. {result['actual'][:150]} "
+                           "Other eligible checks remain subject to the mission limits.")
         self.results.append({"key": case.key, "kind": case.kind, "passed": result.get("passed"),
-                             "actual": result.get("actual"), "duration": result["duration"],
+                             "expected": result.get("expected"), "actual": result.get("actual"), "duration": result["duration"],
                              "findings": [item["category"] for item in result.get("findings", [])]})
         self.emit("result", scenario=asdict(case), requests=self.browser.requests, **result)
 
     async def verify(self, case, result, index):
-        findings = [item for item in result.get("findings", []) if item["signature"] not in self.bugs]
+        findings = list({item["signature"]: item for item in result.get("findings", [])
+                         if item["signature"] not in self.bugs}.values())
         if findings:
             self.emit("message", role="Bug Analyzer", text=f"Checking {len(findings)} new observations in a fresh browser.")
             replay = await self.executor.run(case, f"replay-{index + 1}", capture=not self.benchmark)
             replayed = {item["signature"] for item in replay.get("findings", [])}
             for item in findings:
-                confirmed = item["signature"] in replayed
+                confirmed = result.get("passed") is False and replay.get("passed") is False and item["signature"] in replayed
                 self.verification.append(confirmed)
                 bug = {
                     **item, "key": item["signature"], "url": case.url, "confirmed": confirmed,
@@ -202,8 +241,23 @@ class Engine:
                     "suggested_fix": item["expected"], "steps": self.reproduction(case),
                     "reduced": [], "removed": 0, "replay_success_rate": float(confirmed),
                 }
+                instructions = {
+                    "fragment": "Compare the link fragment with the IDs and named anchors on the page.",
+                    "form_owner": "Inspect the control's form attribute and its form property in the browser.",
+                    "ambiguous_id": "Count the elements with this ID and inspect the references to it.",
+                }
+                if item["category"] in instructions:
+                    bug["steps"] = [*self.reproduction(case), f"Locate {item['target']} in the rendered document.",
+                                    instructions[item["category"]]]
+                if item["category"] == "accessible_name":
+                    bug["steps"] = [*self.reproduction(case), f"Inspect {item['target']} in the rendered document.",
+                                    "Check each aria-labelledby ID against the elements present in the page."]
+                if item["category"] in {"label", "constraints"}:
+                    bug["steps"] = [f"Open {case.url}.", f"Inspect {item['target']} in the rendered document.",
+                                    "Check the label association in the browser." if item["category"] == "label"
+                                    else "Compare the declared minimum and maximum bounds."]
                 self.bugs[item["signature"]] = bug
-                self.emit("bug", **bug)
+                self.emit("bug", scenario_key=case.key, logs=result.get("logs", []), replay_logs=replay.get("logs", []), **bug)
         elif result.get("passed") is False and result.get("signature") and result["signature"] not in self.bugs:
             await self.analyze(case, result, index)
 
@@ -227,7 +281,7 @@ class Engine:
         hint, fix = GUIDANCE.get(case.key, ("Inspect the server response and the captured browser behavior.",
                                           "Compare the observed result with the documented behavior."))
         bug = {
-            "key": case.key, "title": case.title, "url": case.url, "severity": "High" if case.risk >= 85 else "Medium",
+            "key": case.key, "title": case.title, "url": case.url, "category": case.kind, "severity": "High" if case.risk >= 85 else "Medium",
             "actual": result["actual"], "expected": result["expected"], "confirmed": confirmed,
             "possible_cause": hint, "suggested_fix": fix, "screenshot": result.get("screenshot"),
             "replay_screenshot": replay.get("screenshot"),
@@ -236,12 +290,29 @@ class Engine:
             "reduction_attempts": attempts, "reduction_matches": successes,
         }
         self.bugs[signature] = bug
-        self.emit("bug", **bug)
+        self.emit("bug", scenario_key=case.key, logs=result.get("logs", []), replay_logs=replay.get("logs", []), **bug)
 
     def reproduction(self, case):
         if case.kind in {"interaction", "form_check", "layout_check"}:
             trail = [f"Activate {entry['action']['name']}." for entry in case.data["trail"]]
-            return [f"Open {case.url}.", *trail, f"Execute {case.title} and compare the observed result."]
+            steps = [f"Open {case.url}."]
+            if self.config.staging:
+                steps.append("Disable network access in the disposable browser context.")
+            steps.extend(trail)
+            if case.kind == "form_check":
+                action = case.data["action"]
+                if action["required"]:
+                    steps.append(f"Clear {case.title} and inspect validity.valueMissing without submitting.")
+                if action["type"] in {"email", "url"}:
+                    steps.append(f"Enter invalid-example in {case.title} and inspect validity.typeMismatch.")
+            elif case.kind == "layout_check":
+                steps.append("Resize to 390 x 844 and compare scrollWidth to innerWidth.")
+            else:
+                steps.append(f"Activate {case.title} and check the announced state.")
+            return steps
+        if case.kind == "multi" and not self.fixture:
+            return [f"Open {case.url} simultaneously in {self.config.users} separate contexts.",
+                    "Compare the HTTP status of each document."]
         if case.kind == "multi":
             return [f"Open {case.url} in {self.config.users} independent browser contexts.",
                     "Submit Reserve demo room simultaneously.", "Reload and read confirmed reservations."]
@@ -261,16 +332,22 @@ class Engine:
     def summary(self):
         recovered = [case["passed"] for case in self.results if case["kind"] == "chaos" and case["passed"] is not None]
         visited = sum(data["visited"] for _, data in self.graph.nodes(data=True))
-        return {"tests": len(self.results), "passed": sum(case["passed"] is True for case in self.results),
+        checks = [case for case in self.results if case["kind"] in
+                  {"interaction", "form_check", "layout_check", "workflow", "rule", "fixture_rule", "multi", "chaos"}]
+        return {"checks_attempted": len(checks),
+                "checks_conclusive": sum(case["passed"] is not None for case in checks),
+                "tests": len(self.results), "passed": sum(case["passed"] is True for case in self.results),
                 "failed": sum(case["passed"] is False for case in self.results),
                 "inconclusive": sum(case["passed"] is None for case in self.results),
+                "unresolved_visits": sum(case["kind"] == "visit" and case["passed"] is None
+                                         for case in self.results),
                 "confirmed": [bug["key"] for bug in self.bugs.values() if bug["confirmed"]],
                 "coverage": round(100 * visited / max(1, len(self.graph)), 1),
                 "visited": visited, "discovered": len(self.graph), "actions": self.browser.actions, "requests": self.browser.requests,
                 "seconds": round(monotonic() - self.started, 3),
                 "reproduction_rate": sum(self.verification) / len(self.verification) if self.verification else None,
                 "resilience": round(100 * sum(recovered) / len(recovered), 1) if recovered else None,
-                "chaos_samples": len(recovered), "mode": self.planner.mode,
+                "chaos_samples": len(recovered), "mode": self.planner.mode, "ai": dict(self.ai),
                 "sequence": [result["key"] for result in self.results],
                 "finish_reason": self.finish_reason, "scan_mode": self.config.scan_mode,
                 "testing_mode": self.config.testing_mode, "state_coverage": self.surfaces.summary(),
@@ -295,11 +372,14 @@ class Engine:
         graph.add_edge("act", "plan")
         scan = asyncio.create_task(graph.compile().ainvoke(
             {"count": 0}, {"recursion_limit": self.config.max_tests * 2 + 6}))
-        monitor = asyncio.create_task(watch_mission(self.directory, self.deadline))
+        policy = self.browser.approved if self.config.staging else None
+        monitor = asyncio.create_task(watch_mission(self.directory, self.deadline, policy))
         try:
             done, _ = await asyncio.wait({scan, monitor}, return_when=asyncio.FIRST_COMPLETED)
             if scan in done:
                 await scan
+                if monotonic() >= self.deadline:
+                    self.finish_reason = "mission_timeout"
             else:
                 self.finish_reason = monitor.result()
         finally:
@@ -309,8 +389,11 @@ class Engine:
                 await monitor
             with suppress(asyncio.CancelledError):
                 await scan
+        if policy and not policy():
+            self.finish_reason = "approval_revoked"
+            self.emit("message", role="Worker", text="Staging authorization changed. Start a new approved mission.")
         if self.finish_reason == "exploration_exhausted":
-            ending = ("All discovered in-scope routes were checked. Controls without declared routes were inventoried."
+            ending = ("The authorized navigation queue is empty. Controls without declared routes were inventoried."
                       if self.config.testing_mode == "passive" else
                       "The authorized route and state exploration queue is empty. Coverage records remaining controls.")
             self.emit("message", role="Explorer", text=ending)

@@ -15,7 +15,7 @@ from testpilot.worker import BROWSER_ARGS
 
 
 @contextmanager
-def application(flawed=False, documents=False):
+def application(flawed=False, documents=False, tab=None):
     writes = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -28,7 +28,12 @@ def application(flawed=False, documents=False):
             self.end_headers()
 
         def do_GET(self):
-            if self.path == "/sign-in":
+            if tab is not None:
+                reveal = "" if tab == "broken" else "document.getElementById('view').hidden=false"
+                body = f"""<button role="tab" aria-selected="false" aria-controls="view"
+                    onclick="this.setAttribute('aria-selected','true');{reveal}">View</button>
+                    <section role="tabpanel" id="view" hidden>Content</section>"""
+            elif self.path == "/sign-in":
                 body = """<label>Account <input id="account" type="email"></label>
                     <label>Passphrase <input id="phrase" type="password"></label>
                     <button id="enter" type="button" data-testpilot-safe
@@ -76,9 +81,9 @@ def application(flawed=False, documents=False):
         thread.join()
 
 
-async def run_site(chromium, directory, mode, flawed=False, documents=False):
+async def run_site(chromium, directory, mode, flawed=False, documents=False, tab=None):
     directory.mkdir()
-    with application(flawed=flawed, documents=documents) as (url, writes):
+    with application(flawed=flawed, documents=documents, tab=tab) as (url, writes):
         cfg = Config(url=url, authorized=True, allowed_origin=url, testing_mode=mode,
                      max_tests=16, max_duration_s=120, timeout_ms=10000, recording=False)
         store = Store(directory / "journal.sqlite")
@@ -197,6 +202,10 @@ def test_external_read_only_interactions_in_chromium(tmp_path):
     <button>View opening hours</button>
     <button data-route="/opaque-removal">Delete membership</button>
     <button>Continue</button>
+    <select aria-label="Display style" onchange="fetch('/unexpected-change')"><option>A</option><option>B</option></select>
+    <select aria-label="Remote view" onfocus="fetch('/unexpected-focus').catch(()=>{})"><option>A</option></select>
+    <select aria-label="Payment card"><option>A</option></select>
+    <form><select aria-label="Form choice"><option>A</option></select></form>
     <form><input aria-label="Notes"><button type="button" data-route="/opaque-form-route">View selections</button>
       <button formaction="/opaque-submit">Open summary</button></form>
     <a href="http://studio.example.test:81/other-port">Other port</a>
@@ -268,6 +277,11 @@ def test_external_read_only_interactions_in_chromium(tmp_path):
     assert summary["finish_reason"] == "exploration_exhausted", summary
     assert ("GET", "studio.example.test", "/guide") in traffic
     assert set(traffic) <= {("GET", "studio.example.test", "/"), ("GET", "studio.example.test", "/guide")}
+    assert any("Display style" in c["name"] and "Selection unchanged" in c.get("outcome", "")
+               and c["status"] == "tested" for c in checks)
+    assert any("Remote view" in c["name"] and c["status"] == "skipped" for c in checks)
+    for label in ("Payment card", "Form choice"):
+        assert any(c["name"] == label and c["status"] == "skipped" for c in checks)
     for name in ("View availability", "View reservation", "Open preview"):
         assert any(check["name"] == name and check["status"] == "skipped" and "attempted" in check["outcome"]
                    for check in checks), (name, checks)
@@ -278,3 +292,21 @@ def test_external_read_only_interactions_in_chromium(tmp_path):
                and check["outcome"] == "No observable state change" for check in checks)
     assert any(event["kind"] == "evidence" and (tmp_path / event["data"]["file"]).is_file() for event in events)
     print(json.dumps({key: summary[key] for key in ("seconds", "visited", "state_coverage", "confirmed")}))
+
+def test_selected_tab_requires_its_declared_panel(tmp_path):
+    async def test():
+        async with async_playwright() as playwright:
+            chromium = await playwright.chromium.launch()
+            try:
+                for tab in ("broken", "working"):
+                    summary, events = await run_site(chromium, tmp_path / tab, "interactive", tab=tab)
+                    assert summary["checks_conclusive"] >= 1
+                    bugs = [e["data"] for e in events if e["kind"] == "bug"]
+                    if tab == "broken":
+                        assert len(bugs) == 1 and bugs[0]["confirmed"]
+                        assert "aria-selected is true" in bugs[0]["actual"]
+                    else:
+                        assert not bugs
+            finally:
+                await chromium.close()
+    asyncio.run(test())

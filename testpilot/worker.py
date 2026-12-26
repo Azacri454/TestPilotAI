@@ -1,6 +1,7 @@
 """Process entry point. Windows Playwright gets its own subprocess-capable event loop."""
 
 import argparse
+import os
 import asyncio
 from contextlib import AsyncExitStack, suppress
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from playwright.async_api import Error as BrowserError, async_playwright
 from .demo import BUGS, fixture
 from .engine import Engine, watch_mission
 from .model import Config
+from .mission import Journal, schedule, orchestrate
 from .report import write_reports
 from .store import Store
 
@@ -30,7 +32,8 @@ async def benchmark(chromium, config, store, run, directory, seeds, deadline=Non
                     return cases
                 with fixture(inventory) as (url, state):
                     trial = config.model_copy(update={"url": url})
-                    summary = await Engine(chromium, trial, store, run, directory, state,
+                    trial_store = Journal(store.store, "benchmark", f"{seed}/{strategy}/{variant}") if isinstance(store, Journal) else store
+                    summary = await Engine(chromium, trial, trial_store, run, directory, state,
                                            strategy=strategy, seed=seed, benchmark=True, deadline=deadline).execute()
                 detected = set(summary["confirmed"])
                 positives = detected & expected if variant == "seeded" else set()
@@ -45,16 +48,63 @@ async def benchmark(chromium, config, store, run, directory, seeds, deadline=Non
 
 
 async def start_chromium(stack, config):
+    # route.fetch runs in the Playwright Node driver. Use the Windows
+    # trust store as well as bundled roots, respecting operator overrides.
+    if os.name == "nt":
+        os.environ.setdefault("NODE_USE_SYSTEM_CA", "1")
     playwright = await stack.enter_async_context(async_playwright())
-    return await playwright.chromium.launch(headless=True, args=BROWSER_ARGS, timeout=config.timeout_ms * 2)
+    # A short page timeout must not cap a cold Chromium launch at 2-3 seconds.
+    # The mission monitor still cancels startup at the overall deadline.
+    return await playwright.chromium.launch(headless=True, args=BROWSER_ARGS, timeout=max(15000, config.timeout_ms * 2))
+
+
+def mission_status(reason, summary=None):
+    terminal = {"approval_revoked": "stopped", "entry_failed": "error", "entry_restricted": "inconclusive",
+                "mission_timeout": "timed_out", "stopped": "stopped"}
+    if reason in terminal:
+        return terminal[reason]
+    if (summary and summary.get("testing_mode") == "functional" and summary.get("checks_conclusive") == 0
+            and not summary["failed"]):
+        return "inconclusive"
+    if summary and summary["tests"] == summary["inconclusive"]:
+        return "inconclusive"
+    if reason in {"scenario_budget", "request_budget"} or summary and summary.get("unresolved_visits"):
+        return "partial"
+    return "complete"
 
 
 async def run_worker(database, directory, run):
     store = Store(database)
+    # Keep the WAL open between short event transactions. Closing the last
+    # connection after every event forces a checkpoint on the worker loop.
+    with store.connection():
+        await execute_run(store, directory, run)
+
+
+async def execute_run(store, directory, run):
+    result = None
+    unified_status = None
     row = next(item for item in store.runs() if item["id"] == run)
     options = row["config"]
-    config = Config.model_validate(options)
     directory.mkdir(parents=True, exist_ok=True)
+    try:
+        config = Config.model_validate(options, context={"staging_grants": store.staging_grants()})
+        if os.getenv("TESTPILOT_CLOUD") == "1":
+            from .cloud import validate_target
+            validate_target(config.url)
+        if "capabilities" in options:
+            schedule(config, options)
+        lab = options.get("lab")
+        if lab is not None and (not options.get("fixture") or options.get("benchmark")
+                                or lab not in ("multi", "chaos") or lab == "chaos" and not config.faults):
+            raise ValueError("Invalid isolated lab configuration.")
+        if config.staging and (options.get("fixture") or options.get("benchmark")):
+            raise ValueError("Staging permissions cannot be used for a fixture or benchmark.")
+    except ValueError:
+        store.status(run, "error")
+        store.add(run, "message", role="Worker", text="Mission configuration or target approval is no longer valid.")
+        write_reports(store, run, directory)
+        raise
     store.status(run, "running")
     store.add(run, "message", role="Worker", text="Starting Chromium.")
     created = datetime.fromisoformat(row["created"])
@@ -72,18 +122,23 @@ async def run_worker(database, directory, run):
             chromium = launch.result()
             store.add(run, "message", role="Worker", text="Chromium is ready.")
             monitor.cancel()
-            if options.get("benchmark"):
+            if "capabilities" in options:
+                reason, unified_status = await orchestrate(chromium, config, options, store, run, directory,
+                                                          deadline, benchmark, mission_status)
+            elif options.get("benchmark"):
                 await benchmark(chromium, config, store, run, directory, options["seeds"], deadline)
                 reason = "mission_timeout" if monotonic() >= deadline else ""
             elif options.get("fixture"):
                 with fixture(options["bugs"]) as (url, state):
                     local = config.model_copy(update={"url": url})
-                    result = await Engine(chromium, local, store, run, directory, state, deadline=deadline).execute()
+                    result = await Engine(chromium, local, store, run, directory, state, deadline=deadline, lab=lab).execute()
                 reason = result["finish_reason"]
             else:
                 result = await Engine(chromium, config, store, run, directory, deadline=deadline).execute()
                 reason = result["finish_reason"]
-        status = "stopped" if (directory / "stop").exists() else "timed_out" if reason == "mission_timeout" else "complete"
+        if (directory / "stop").exists():
+            reason = "stopped"
+        status = "stopped" if reason == "stopped" else unified_status or mission_status(reason, result)
         store.status(run, status)
         store.add(run, "finish", finish_reason=reason,
                   seconds=round((datetime.now(timezone.utc) - created).total_seconds(), 3))

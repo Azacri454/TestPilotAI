@@ -1,0 +1,67 @@
+services:
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      OPERATOR_HASH: ${OPERATOR_HASH:?Set the operator password hash}
+      UI_SITE: ${UI_SITE:-http://localhost:18080}
+      DEMO_SITE: ${DEMO_SITE:-http://localhost:18081}
+      PORT: ${PORT:-8080}
+    ports:
+      - "${HTTP_BIND:-127.0.0.1:18080:18080}"
+      - "${HTTPS_BIND:-127.0.0.1:18081:18081}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+  resolver:
+    build:
+      context: .
+      target: resolver
+    network_mode: service:gateway
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 256m
+  app:
+    build:
+      context: .
+      target: production
+    network_mode: service:gateway
+    depends_on: [resolver, ollama]
+    init: true
+    restart: unless-stopped
+    shm_size: 1gb
+    mem_limit: 4g
+    pids_limit: 768
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PORT: ${PORT:-8080}
+      TESTPILOT_CLOUD: "1"
+      TESTPILOT_DEMO_LINK: ${DEMO_SITE:-http://localhost:18081}
+      TESTPILOT_STAGING_ORIGINS: ${TESTPILOT_STAGING_ORIGINS:-}
+      TESTPILOT_EMAIL_ALERTS: ${TESTPILOT_EMAIL_ALERTS:-0}
+      TESTPILOT_SMTP_USER: ${TESTPILOT_SMTP_USER:-}
+      TESTPILOT_SMTP_PASSWORD: ${TESTPILOT_SMTP_PASSWORD:-}
+      TESTPILOT_SMTP_HOST: ${TESTPILOT_SMTP_HOST:-}
+      TESTPILOT_ADMIN_EMAIL: ${TESTPILOT_ADMIN_EMAIL:-}
+    volumes:
+      - journal:/data
+      - ./deploy/resolv.conf:/etc/resolv.conf:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/',timeout=5)"]
+      interval: 30s
+      start_period: 60s
+  ollama:
+    image: ollama/ollama:latest
+    network_mode: service:gateway
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: 127.0.0.1:11434
+      OLLAMA_NUM_PARALLEL: "1"
+    volumes:
+      - models:/root/.ollama
+    mem_limit: 3g
+volumes:
+  journal:
+  models:
+  certificates:

@@ -1,0 +1,11 @@
+**
+!requirements.txt
+!testpilot/
+!testpilot/*.py
+!tests/
+!tests/*.py
+!pytest.ini
+!deploy/
+!deploy/Railway.Caddyfile
+**/__pycache__/
+**/*.pyc

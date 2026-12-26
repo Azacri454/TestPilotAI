@@ -9,6 +9,27 @@ from testpilot.planner import Planner
 from testpilot.store import Store
 
 
+def test_repeated_network_blocks_defer_similar_checks():
+    url = "http://127.0.0.1:8081/"
+    cfg = Config(url=url, allowed_origin=origin_url(url), authorized=True, testing_mode="functional", max_tests=14)
+    planner = Planner(cfg, demo=False)
+    planner.observe(planner.choose(), {"passed": True})
+    for i in range(8):
+        planner.offer(Scenario(f"page{i}", "Page", "visit", url + str(i), 37))
+        planner.offer(Scenario(f"layout{i}", "Mobile viewport", "layout_check", url + str(i), 78))
+    for _ in range(2):
+        check = planner.choose()
+        assert check.kind == "layout_check"
+        planner.observe(check, {"interaction_status": "skipped", "blocked_request": "GET script"})
+        for _ in range(2):
+            page = planner.choose()
+            assert page.kind == "visit"
+            planner.observe(page, {"passed": True})
+    assert planner.choose().kind == "visit"
+    planner.offer(Scenario("field", "Email", "form_check", url, 82))
+    assert planner.choose().kind == "form_check"
+
+
 def test_scope_requires_explicit_matching_origin():
     with pytest.raises(ValueError):
         Config(url="https://example.com", mission="Check links")
@@ -141,3 +162,70 @@ def test_ollama_only_ranks_known_scenarios_and_suggests_unapproved_rules(monkeyp
     assert len(suggested) == 1 and suggested[0]["approved"] is False
     assert planner.mode.startswith("Ollama")
     assert planner.recommendation == {"scenario": "entry", "reason": "The entry page has not been observed."}
+
+
+def test_report_coverage_and_ai_accounting():
+    from testpilot.report import page_results, planning_summary
+    nodes = [{"url": key, "visited": key in "ab"} for key in "abcd"]
+    results = [{"scenario": {"kind": kind, "url": url}, "passed": verdict}
+               for kind, url, verdict in [("form_check", "a", False), ("rule", "b", None), ("visit", "c", None)]]
+    rows = list(page_results(nodes, results, [{"url": "a", "confirmed": False}]))
+    assert [r["stage"] for r in rows] == ["Tested", "Visited", "Inaccessible or inconclusive", "Discovered"]
+    assert rows[0]["confirmed"] == 0 and rows[0]["suspected"] == rows[0]["checks"] == 1
+    ai = dict(accepted=1, selected=0, fallbacks=1, suggested_rules=0, hypotheses=1)
+    assert "AI assisted" in planning_summary({"mode": "Deterministic", "ai": ai})
+    assert "Deterministic" in planning_summary({"ai": dict(ai, accepted=0, hypotheses=0)})
+
+
+def test_hypothesis_schema_only_references_failed_observations():
+    planner = Planner(Config(url="http://127.0.0.1:8081/"), demo=False)
+    recent = [{"key": "unknown", "passed": None}, {"key": "success", "passed": True}]
+    assert "failure" not in planner.ollama_payload({"next": {}}, recent)["format"]["properties"]
+    recent.append({"key": "failed", "passed": False})
+    schema = planner.ollama_payload({"next": {}}, recent)["format"]
+    assert schema["properties"]["failure"]["enum"] == ["failed"]
+
+    import json
+    for note, retained in [("stock", False), ("Check the quantity before and after saving.", True)]:
+        response = dict(next="next", reason="Follow up", failure="failed", hypothesis=note)
+        planner.accept_ollama({"next": {}}, {"response": json.dumps(response)})
+        assert bool(planner.hypothesis) is retained
+
+
+def test_lab_queue_is_scoped_even_with_custom_weights(tmp_path):
+    from testpilot.controller import Controller
+    cfg = Config(url="http://127.0.0.1:8081/", weights=(0, 0, 0, 1), faults=["slow"])
+    links = [{"url": cfg.url + path, "label": path, "workflow": path}
+             for path in ("hotel", "health", "cart")]
+    for lab, key in (("multi", "reservation"), ("chaos", "slow")):
+        planner = Planner(cfg, True, lab=lab)
+        planner.discover(links)
+        assert set(planner.pending) == {"entry", key}
+        with pytest.raises(ValueError):
+            Controller(tmp_path).start(cfg, lab=lab)
+    with pytest.raises(ValueError):
+        Controller(tmp_path).start(cfg.model_copy(update={"faults": []}), demo=True, lab="chaos")
+
+
+def test_model_explanation_requires_matching_numeric_evidence():
+    planner = Planner(Config(url="http://127.0.0.1:8081/"), demo=False)
+    recent = [{"key": "check", "passed": False, "expected": "eq 45", "actual": 40.0}]
+    planner.hypothesis = {"key": "check", "text": "Investigate the slow service and retry logic."}
+    assert planner.grounded_hypothesis(recent) is None
+    planner.hypothesis["text"] = "Observed 40 instead of 45. Check the calculation."
+    assert planner.grounded_hypothesis(recent)["actual"] == 40
+    assert planner.grounded_hypothesis([dict(recent[0], passed=None)]) is None
+    assert planner.grounded_hypothesis([dict(recent[0], actual=-40)]) is None
+
+
+def test_address_defaults_to_https_without_changing_scope():
+    from testpilot.model import website_url
+
+    assert website_url(" Example.TEST ") == "https://example.test/"
+    assert website_url("//example.test:8443/help?tab=2#/notes") == "https://example.test:8443/help?tab=2#/notes"
+    assert website_url("http://127.0.0.1:8000") == "http://127.0.0.1:8000/"
+    assert website_url("example.test:443/path") == "https://example.test/path"
+    for invalid in ("ftp://example.test", "user@example.test", "https://user:pw@example.test",
+                    "javascript:alert(1)", "/page", "bad address", "example.test:99999", "https://"):
+        with pytest.raises(ValueError):
+            website_url(invalid)

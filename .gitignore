@@ -5,3 +5,17 @@ __pycache__/
 .testpilot/
 .browsers/
 Microsoft/
+.env.*
+!.env.example
+*.sqlite*
+*.db
+*.gguf
+.ollama/
+.cloudflared/
+*.pem
+*.key
+*.webm
+*.har
+*.zip
+*.log
+.secrets/

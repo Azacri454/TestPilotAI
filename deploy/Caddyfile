@@ -1,0 +1,25 @@
+{
+    admin off
+}
+
+(operator) {
+    @foreign {
+        header Origin *
+        not header Origin {args[0]}
+    }
+    respond @foreign 403
+    basic_auth {
+        operator {$OPERATOR_HASH}
+    }
+    header Cache-Control "private, no-store"
+    reverse_proxy 127.0.0.1:{args[1]} {
+        header_up -Authorization
+    }
+}
+
+{$UI_SITE} {
+    import operator {$UI_SITE} {$PORT}
+}
+{$DEMO_SITE} {
+    import operator {$DEMO_SITE} 8081
+}
