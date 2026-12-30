@@ -8,3 +8,18 @@ Microsoft/
 
 runtime/
 Exemples/
+.env.*
+!.env.example
+.streamlit/secrets.toml
+secrets.toml
+*.log
+*.err
+*.sqlite*
+*.db
+*.webm
+*.pem
+*.key
+*.py[cod]
+*.zip
+.coverage
+pytest-cache-files-*/

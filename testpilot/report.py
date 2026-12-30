@@ -374,7 +374,7 @@ def report_pdf(document, directory):
         os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
     source, _ = render_report(document, directory, printing=True)
     with sync_playwright() as driver:
-        browser = driver.chromium.launch()
+        browser = driver.chromium.launch(executable_path=os.getenv("TESTPILOT_CHROMIUM"))
         try:
             page = browser.new_page(offline=True, java_script_enabled=False, service_workers="block")
             print_style = """

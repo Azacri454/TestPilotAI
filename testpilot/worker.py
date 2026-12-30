@@ -55,7 +55,7 @@ async def start_chromium(stack, config):
     playwright = await stack.enter_async_context(async_playwright())
     # A short page timeout must not cap a cold Chromium launch at 2-3 seconds.
     # The mission monitor still cancels startup at the overall deadline.
-    return await playwright.chromium.launch(headless=True, args=BROWSER_ARGS, timeout=max(15000, config.timeout_ms * 2))
+    return await playwright.chromium.launch(executable_path=os.getenv("TESTPILOT_CHROMIUM"), headless=True, args=BROWSER_ARGS, timeout=max(15000, config.timeout_ms * 2))
 
 
 def mission_status(reason, summary=None):

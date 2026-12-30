@@ -2,6 +2,10 @@
 
 TestPilot AI is a Python QA workspace for GenHacks 2026. It explores a website in Chromium, discovers scenarios from links and approved business rules, and updates the testing plan as evidence arrives. The Northstar demo includes fictional commerce and reservation workflows with selectable defects and a reference mode.
 
+## Streamlit Community Cloud
+
+Run `streamlit run app.py` from the repository root. See the [deployment guide](docs/STREAMLIT.md) for configuration, session storage and feature coverage.
+
 ## Run on Windows
 
 Open PowerShell in the repository. Use Python 3.11 or newer.

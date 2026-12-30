@@ -1,6 +1,7 @@
 """Mission-aware scenario generation and explainable priority selection."""
 
 import json
+import os
 import random
 import re
 
@@ -13,7 +14,7 @@ from pydantic import ValidationError
 from .model import Rule, Scenario
 from .navigation import page_url, route_key
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
+OLLAMA_URL = os.getenv("TESTPILOT_OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
 
 DEMO_CONTRACTS = (
     ("discount", "10% promotion on a $50 bag", "/cart", "total", "eq", 45, 78, ("catalog", "add", "cart", "discount")),

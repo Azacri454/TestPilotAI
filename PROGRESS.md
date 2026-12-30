@@ -284,3 +284,6 @@ Store.lab_runs queries recorded primary scenario results. Multi-User and Chaos n
 
 ## Handoff ZIP validation
 TestPilotAI-Binome.zip contains 58 files including DEMARRER.md. Verified ZIP integrity, extracted file equality and Python compilation. The extracted copy passed 30 tests from test_core.py and test_presentation.py using the existing Python environment in 1.38 s. No fresh dependency installation or external mission.
+
+## Streamlit Community Cloud preparation
+Windows verification with the bundled runtime passed 45 tests across core, presentation, mission and report with two Windows transport cleanup warnings. Python 3.11.2 and Streamlit 1.69.0 passed pip check and 33 tests across Streamlit, core, presentation and report. The two suites overlap. The local Streamlit health endpoint returned ok. AppTest ran the ten views, an isolated two-scenario Chromium mission and JSON, HTML and PDF bundle exports. Linux Community Cloud, external services and remote publishing remain unverified.
